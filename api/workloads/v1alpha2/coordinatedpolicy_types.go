@@ -138,8 +138,9 @@ type RollingUpdateCoordinationStrategy struct {
 	// is a replica count, a percentage a share of a role's replicas; the bound is per role, not
 	// a cap on the spread.
 	//
-	// Followers advance in the same round as the slowest role, so the spread between two roles
-	// can exceed maxSkew. A replica is a RoleInstance, so an absolute value equals a pod count
+	// By default only the slowest role advances in a round, which is the pacing every earlier
+	// release had. With ParallelAdvance set, followers advance in the same round as the slowest
+	// role, so the spread between two roles can exceed maxSkew. A replica is a RoleInstance, so an absolute value equals a pod count
 	// only when each replica owns one Pod. A rollout whose remaining skew cannot be reached
 	// from the current state is released once no other coordinated role advances in the same
 	// round, and that release can take a target past the bound.

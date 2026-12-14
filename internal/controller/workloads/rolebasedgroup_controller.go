@@ -1975,7 +1975,7 @@ func (r *RoleBasedGroupReconciler) handleCoordinationStrategies(
 			// its aggregate and its warning entry behind, so clear both here: nothing else on a
 			// healthy RBG writes that field, and a stale non-zero value would contradict the
 			// field's contract that it is zero when no policy applies.
-			return nil, nil, r.clearCoordinationState(ctx, rbg)
+			return nil, nil, coordinationStatusError(ctx, r.clearCoordinationState(ctx, rbg))
 		}
 		return nil, nil, err
 	}
@@ -2709,12 +2709,21 @@ func calculateNextRollingTarget(
 	// leaves prefill held at 100 by its band from decode and encoder held at 200 by its
 	// ceiling from prefill's observed count, and once decode reaches 10 neither of them
 	// can move, because each ceiling is measured from the other's observed count.
-	anyOtherRoleAdvanced := false
+	// The check asks whether another role CAN advance, not whether this round moved it. In
+	// default mode no follower moves in a round, so a this-round comparison is structurally
+	// false and the release would fire while a follower still had unblocked progress of its
+	// own, growing the spread the band exists to bound. A role that is neither at its desired
+	// replicas nor held by its own partition ceiling can still advance.
+	anotherRoleCanAdvance := false
 	for role := range coordinationRoles {
-		if role != slowestRole && rollingTarget[role] > updatedReplicas[role] {
-			anyOtherRoleAdvanced = true
-			break
+		if role == slowestRole || updatedReplicas[role] >= desiredReplicas[role] {
+			continue
 		}
+		if ceiling, ok := maxUpdated[role]; ok && updatedReplicas[role] >= ceiling {
+			continue
+		}
+		anotherRoleCanAdvance = true
+		break
 	}
 	// The release is not gated on parallelAdvance: a role pinned by its own partition can never
 	// advance, in either mode, so the slowest role has to be let through or the rollout stops
@@ -2722,7 +2731,7 @@ func calculateNextRollingTarget(
 	// test/e2e/upgrade/profile.go records as an accepted interpretation change, with
 	// Test_calculateNextRollingTarget_DefaultModeNeverMovesBackwards pinning the floor that goes
 	// with it.
-	if !anyOtherRoleAdvanced &&
+	if !anotherRoleCanAdvance &&
 		rollingTarget[slowestRole] == updatedReplicas[slowestRole] &&
 		updatedReplicas[slowestRole] < desiredReplicas[slowestRole] {
 		rollingTarget[slowestRole] = min(updatedReplicas[slowestRole]+nextRollingStep, desiredReplicas[slowestRole])
