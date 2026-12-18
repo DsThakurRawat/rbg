@@ -3,11 +3,15 @@ name: v0.9.0 upgrade hop
 # Scratch workflow, fork only. It runs the one upgrade leg the PR adds, so the hop can be
 # exercised without touching the PR branch or the upstream matrix.
 on:
+  # A push trigger is what actually starts this: workflow_dispatch needs the file on the
+  # default branch, and this workflow deliberately lives on a scratch branch only.
+  push:
+    branches: [ci/v090-upgrade-hop]
   workflow_dispatch:
     inputs:
       pr_sha:
         description: commit under test
-        required: true
+        required: false
         default: a62758091746744142ee8194e892eaefaef7d9fd
 
 permissions: read-all
@@ -42,7 +46,7 @@ jobs:
         uses: actions/checkout@v5.0.0
         with:
           repository: DsThakurRawat/rbg
-          ref: ${{ inputs.pr_sha }}
+          ref: ${{ inputs.pr_sha || 'a62758091746744142ee8194e892eaefaef7d9fd' }}
           path: ${{ env.GOPATH }}/src/sigs.k8s.io/rbgs
           fetch-depth: 0
 
