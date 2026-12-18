@@ -12,7 +12,7 @@ on:
       pr_sha:
         description: commit under test
         required: false
-        default: af657bea49dcc3039e4dfc8f8b612fcfc1b0602f
+        default: 5c3acbe84f514a7c3a05a85fd08a75cf629f75ec
 
 permissions: read-all
 
@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@v5.0.0
         with:
           repository: DsThakurRawat/rbg
-          ref: ${{ inputs.pr_sha || 'af657bea49dcc3039e4dfc8f8b612fcfc1b0602f' }}
+          ref: ${{ inputs.pr_sha || '5c3acbe84f514a7c3a05a85fd08a75cf629f75ec' }}
           path: ${{ env.GOPATH }}/src/sigs.k8s.io/rbgs
           fetch-depth: 0
 
