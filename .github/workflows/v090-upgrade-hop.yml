@@ -1,0 +1,131 @@
+name: v0.9.0 upgrade hop
+
+# Scratch workflow, fork only. It runs the one upgrade leg the PR adds, so the hop can be
+# exercised without touching the PR branch or the upstream matrix.
+on:
+  # A push trigger is what actually starts this: workflow_dispatch needs the file on the
+  # default branch, and this workflow deliberately lives on a scratch branch only.
+  push:
+    branches: [ci/v090-upgrade-hop]
+  workflow_dispatch:
+    inputs:
+      pr_sha:
+        description: commit under test
+        required: false
+        default: a70d4acb3de69feb8d4086f1048d437423852473
+
+permissions: read-all
+
+env:
+  GO_VERSION: 1.26.6
+  GOTOOLCHAIN: local
+  KIND_VERSION: v0.31.0
+  KUBERNETES_VERSION: v1.31.12
+  VOLCANO_VERSION: v1.15.1
+  LWS_VERSION: v0.7.0
+  SCHEDULER_PLUGINS_VERSION: v0.32.7
+  KIND_IMAGE_PLATFORM: linux/amd64
+
+jobs:
+  hop:
+    runs-on: ubuntu-latest
+    name: v0.9.0 -> source
+    env:
+      GOPATH: ${{ github.workspace }}
+      GO111MODULE: on
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}/src/sigs.k8s.io/rbgs
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5.5.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Checkout code under test
+        uses: actions/checkout@v5.0.0
+        with:
+          repository: DsThakurRawat/rbg
+          ref: ${{ inputs.pr_sha || 'a70d4acb3de69feb8d4086f1048d437423852473' }}
+          path: ${{ env.GOPATH }}/src/sigs.k8s.io/rbgs
+          fetch-depth: 0
+
+      - name: Install Kind
+        run: |
+          curl -Lo ./kind https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Install Helm
+        run: |
+          curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          helm version
+
+      - name: Create Kind cluster
+        run: |
+          kind create cluster --name rbgs-upgrade-e2e --image kindest/node:${KUBERNETES_VERSION} --wait 5m
+          kubectl cluster-info
+          kubectl get nodes
+
+      - name: Install LeaderWorkerSet CRDs
+        run: |
+          kubectl apply --server-side -f https://github.com/kubernetes-sigs/lws/releases/download/${LWS_VERSION}/manifests.yaml
+          kubectl get crd leaderworkersets.leaderworkerset.x-k8s.io
+
+      - name: Install Scheduler Plugins
+        run: |
+          helm install scheduler-plugins https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/${SCHEDULER_PLUGINS_VERSION}/scheduler-plugins-${SCHEDULER_PLUGINS_VERSION#v}.tgz \
+            --create-namespace --namespace scheduler-plugins --wait --timeout 300s
+          kubectl get pods -n scheduler-plugins
+
+      - name: Install Volcano Scheduler
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/volcano-sh/volcano/${VOLCANO_VERSION}/installer/volcano-development.yaml
+          kubectl wait --for=condition=ready pod -l app=volcano-scheduler -n volcano-system --timeout=300s
+          kubectl wait --for=condition=ready pod -l app=volcano-admission -n volcano-system --timeout=300s
+          kubectl wait --for=condition=ready pod -l app=volcano-controller -n volcano-system --timeout=300s
+
+      - name: Pre-load e2e test images
+        env:
+          E2E_IMAGE_REGISTRY: docker.io
+          KIND_CLUSTER_NAME: rbgs-upgrade-e2e
+        run: hack/preload-e2e-images.sh
+
+      - name: Load the published images of v0.9.0
+        run: |
+          set -euo pipefail
+          image_archive=$(mktemp "${RUNNER_TEMP}/kind-image.XXXXXX")
+          trap 'rm -f "${image_archive}"' EXIT
+          for repo in rolebasedgroup/rbgs-controller rolebasedgroup/rbgs-upgrade-crd; do
+            image="${repo}:v0.9.0-f19ec8a4"
+            echo "Pulling ${image}"
+            docker pull "${image}"
+            docker image save --platform "${KIND_IMAGE_PLATFORM}" --output "${image_archive}" "${image}"
+            kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
+          done
+
+      - name: Build and load the images under test
+        run: |
+          set -euo pipefail
+          make docker-build-controller docker-build-crd-upgrader TAG=upgrade-e2e
+          image_archive=$(mktemp "${RUNNER_TEMP}/kind-image.XXXXXX")
+          trap 'rm -f "${image_archive}"' EXIT
+          docker image save --platform "${KIND_IMAGE_PLATFORM}" --output "${image_archive}" \
+            rolebasedgroup/rbgs-controller:upgrade-e2e rolebasedgroup/rbgs-upgrade-crd:upgrade-e2e
+          kind load image-archive "${image_archive}" --name rbgs-upgrade-e2e
+
+      - name: Run the v0.9.0 upgrade-compatibility E2E
+        env:
+          CI: "true"
+          RBGS_FROM_GIT_TAG: v0.9.0
+          RBGS_FROM_TAG: v0.9.0-f19ec8a4
+          RBGS_TO_TAG: upgrade-e2e
+        run: make test-e2e-upgrade
+
+      - name: Collect logs on failure
+        if: failure()
+        run: |
+          echo "=== Helm history ==="; helm history rbgs -n rbgs-system || true
+          echo "=== Controller image ==="; kubectl get deploy rbgs-controller-manager -n rbgs-system -o jsonpath='{.spec.template.spec.containers[*].image}' || true
+          echo ""; echo "=== Controller logs ==="; kubectl logs -n rbgs-system -l control-plane=rbgs-controller --tail=300 || true
+          echo "=== Pods ==="; kubectl get pods -A || true
