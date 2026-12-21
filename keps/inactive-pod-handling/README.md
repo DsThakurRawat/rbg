@@ -63,7 +63,8 @@ settings describe it:
 - `restartPolicyConfig.activateAfter` says *when* those triggers are armed.
 
 The triggers are unexpected container restarts, Failed Pods, and loss of a desired member
-Pod observed while Terminating. Member loss is part of the default policy: it is not a
+Pod, either observed while Terminating or missing from a group latched Ready at its current
+generation (see below). Member loss is part of the default policy: it is not a
 separate opt-in, because a lost member that is silently replaced on its own is the failure
 mode #542 reports, and LeaderWorkerSet already behaves this way under the same policy name.
 
@@ -83,16 +84,23 @@ at which the instance was last Ready. Gating on the live `RoleInstanceReady` con
 instead would be unsound: status is written after scaling, so a fault flips the condition
 to False before the restart signal becomes visible, and the policy would never fire again.
 
-A member that disappears without ever being observed as Terminating is deferred to
-[#562](https://github.com/sgl-project/rbg/issues/562); NotReady alone is not a trigger and a
+A desired member that disappears without ever being observed as Terminating counts as lost
+once the instance is known to have had every member in its current group: `readyPolicy:
+AllPodReady` (an unset or unknown policy resolves to `AllPodReady`; only `None` is excluded),
+`status.lastReadyGeneration` equal to the generation, and no `Restarting`
+condition, which a recreation wave keeps until the replacement group is Ready
+([#562](https://github.com/sgl-project/rbg/issues/562),
+[#566](https://github.com/sgl-project/rbg/issues/566)). NotReady alone is not a trigger and a
 NotReady timeout is deferred to [#380](https://github.com/sgl-project/rbg/issues/380).
 
 Compatibility notes:
 
-- The default policy intentionally gains the readiness latch and Terminating-member trigger;
-  existing workloads do **not** retain identical runtime behavior. `lastReadyGeneration`
-  starts at 0 and is populated on the next observed Ready. A Ready instance with an already
-  Terminating desired member at upgrade can be rebuilt on the first reconcile. An existing
+- The default policy intentionally gains the readiness latch and the Terminating-member and
+  missing-member triggers; existing workloads do **not** retain identical runtime behavior.
+  `lastReadyGeneration` starts at 0 and is populated on the next observed Ready. A Ready
+  instance with an already Terminating desired member at upgrade can be rebuilt on the first
+  reconcile, and so can an instance latched Ready at its generation, without a `Restarting`
+  condition, that is missing a desired member. An existing
   instance stuck NotReady without a latch still needs manual deletion of the **RoleInstance**,
   not just one Pod.
 - `activateAfter` has no CRD default and uses `omitempty`. Its getter resolves `Ready`, and
@@ -101,15 +109,17 @@ Compatibility notes:
   and rollout; it does not promise unchanged runtime behavior.
 - Explicitly setting or changing `activateAfter` changes the serialized RoleInstance
   template and can roll the role, even when setting `Ready` where previously omitted.
-  `RecreatePod` can rebuild every RoleInstance and all its Pods; `InPlaceIfPossible` updates
-  RoleInstance specs in place without Pod restarts for a policy-only change.
+  `RecreatePod` with legacy `spec.lifecycle` replaces the RoleInstance and
+  its Pods even for a policy-only change. Without that protocol, a policy-only
+  change moves the spec without restarting Pods, as with `InPlaceIfPossible`.
 - Both served APIs accept the existing policy, but only v1alpha2 can express `activateAfter`.
   A v1alpha1 GET omits it from the response without changing persisted configuration or
   running behavior. A v1alpha1 read-modify-write drops it and resolves to `Ready`, just as it
   already drops backoff delays. An older writer, including a rolled-back controller, may
   drop the field when writing an object/template; the rollback alone does not rewrite stored
-  objects. Losing the serialized field on a write can roll the role again, rebuilding all
-  Pods with `RecreatePod`. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
+  objects. When the new controller handles a write that drops only this field, the
+  policy-only rules above apply. A rolled-back controller handling the same write
+  under `RecreatePod` replaces the RoleInstance and its Pods in either backend. See the [upgrade review](https://github.com/sgl-project/rbg/pull/559#issuecomment-6769631451).
 - LeaderWorkerSet-backed roles keep the policy they had. They are not offered
   `activateAfter` because their behavior is already ungated (LWS's
   `RecreateGroupOnPodRestart` fires on `ContainerRestarted(pod) || PodDeleted(pod)`
@@ -209,8 +219,8 @@ wave's own Terminating triggers until its original Pod UIDs disappear.
 Acquire the RI's `rbg.workloads.x-k8s.io/group-restart-budget-cleanup` finalizer
 before persisting exhaustion and before any Pod retention/deletion. Healthy
 budgeted RIs do not acquire it. Then persist `restartBudgetExhausted=true`, set RI
-`Degraded=True` with reason `GroupRestartBudgetExceeded`, and force
-`RoleInstanceReady=False`. Suppress all replacement creation and updates. Add
+`Degraded=True` and `Progressing=True` with reason `GroupRestartBudgetExceeded`, and
+force `RoleInstanceReady=False`. Suppress all replacement creation and updates. Add
 the same finalizer to the COMPLETE owned group's Pods that can still receive it,
 before requesting deletion of any of them. Already terminating Pods cannot gain
 finalizers. Use owner-UID validation, optimistic
@@ -259,8 +269,8 @@ While explicit recovery or an exhausted topology-revision change waits, keep
 the remaining old owned Pod-object count from the authoritative list after drain
 attempts. Update that message only when the count changes; do not include elapsed
 time or refresh it on retry polls. Preserve the waiting message through the
-generic status reader/computation/writer path. `RoleInstanceReady=False` keeps
-reason `GroupRestartBudgetExceeded`. No new API field or condition is needed.
+generic status reader/computation/writer path. `RoleInstanceReady=False` and
+`Progressing=True` keep reason `GroupRestartBudgetExceeded`. No new API field is needed.
 
 Only then commit the status reset, clearing suppression/count and backoff tracking,
 then remove the RI budget finalizer and consume the annotation. A changed
@@ -366,8 +376,8 @@ foreign owner safety, already-deleting Pods, recovery, stale preannotations, lim
 and policy edits, revision change, teardown, optimistic-lock failures and stale
 status preservation.
 
-Missing-member detection and transient deletion signal retention remain in
-issues #562/#566. Budgeted restarts reuse the existing wave guard and deletion
+Missing-member detection (#562/#566) also applies to budgeted restarts and is
+re-checked against the live Pod list. Budgeted restarts reuse the existing wave guard and deletion
 retry helpers from #573; the guard completes when the original Pod UIDs are gone,
 not when replacements become Ready. No additional Pod ledger is introduced.
 A NotReady timeout remains in issue #380 or a separate RFC.
