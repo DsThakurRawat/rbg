@@ -235,6 +235,17 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 
 					gomega.Expect(f.Client.Create(f.Ctx, policy)).Should(gomega.Succeed())
 					gomega.Expect(f.Client.Create(f.Ctx, rbg)).Should(gomega.Succeed())
+
+					// The partitions below are written by the controller once it has observed the new
+					// template on the children. Sampling before that reads the partitions the children
+					// were created with, where every role holds its whole replica count back, so the
+					// check reports no progress on a rollout that has simply not been planned yet.
+					previousRevisions := make(map[string]string, len(rbg.Spec.Roles))
+					for i := range rbg.Spec.Roles {
+						name := rbg.Spec.Roles[i].Name
+						previousRevisions[name] = roleInstanceSetUpdateRevision(f, rbg, name)
+					}
+
 					updateRbgV2(
 						f, rbg, func(rbg *workloadsv1alpha2.RoleBasedGroup) {
 							for i := range rbg.Spec.Roles {
@@ -246,6 +257,13 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 							}
 						},
 					)
+					for i := range rbg.Spec.Roles {
+						name := rbg.Spec.Roles[i].Name
+						gomega.Eventually(func() string {
+							return roleInstanceSetUpdateRevision(f, rbg, name)
+						}, utils.Timeout, utils.Interval).ShouldNot(gomega.Equal(previousRevisions[name]),
+							"role %s has to observe the new template before its partition means anything", name)
+					}
 
 					roleInstanceSets := make([]workloadsv1alpha2.RoleInstanceSet, 0, len(rbg.Spec.Roles))
 					gomega.Eventually(
@@ -272,17 +290,38 @@ func RunRbgControllerTestCases(f *framework.Framework) {
 					).Should(gomega.BeTrue())
 
 					coordinatedPartitions := 0
-					progressAllowed := 0
 					for _, ris := range roleInstanceSets {
 						if ris.Spec.UpdateStrategy.Partition != nil {
 							coordinatedPartitions++
 						}
-						if roleInstanceSetAllowsRollingProgress(&ris) {
-							progressAllowed++
-						}
 					}
 					gomega.Expect(coordinatedPartitions).Should(gomega.Equal(len(rbg.Spec.Roles)))
-					gomega.Expect(progressAllowed).Should(gomega.BeNumerically(">", 0))
+
+					// "Can start" is a property of the rollout, not of one sample of the partitions. A
+					// single-replica role finishes its update as soon as it is allowed to, and the
+					// partition then returns to the replica count because there is nothing left to
+					// update - so sampling for a partition that allows progress catches either the
+					// moment before the round is planned or the moment after it has completed, and
+					// misses the only window that answers the question. What cannot happen is the
+					// deadlock: the rollout has to reach the new revision on every instance.
+					gomega.Eventually(func() int32 {
+						updated := int32(0)
+						for i := range rbg.Spec.Roles {
+							ris := &workloadsv1alpha2.RoleInstanceSet{}
+							if err := f.Client.Get(f.Ctx, client.ObjectKey{
+								Name:      rbg.GetWorkloadName(&rbg.Spec.Roles[i]),
+								Namespace: rbg.Namespace,
+							}, ris); err != nil {
+								return 0
+							}
+							if ris.Status.UpdateRevision != "" &&
+								ris.Status.CurrentRevision == ris.Status.UpdateRevision {
+								updated += ris.Status.UpdatedReplicas
+							}
+						}
+						return updated
+					}, utils.Timeout, utils.Interval).Should(gomega.BeNumerically(">=", 2),
+						"a coordinated rollout over single-replica roles has to reach the new revision on both roles")
 				},
 			)
 
@@ -530,25 +569,6 @@ func updateRbgV2(
 			return f.Client.Update(f.Ctx, rbg) == nil
 		}, utils.Timeout, utils.Interval,
 	).Should(gomega.BeTrue())
-}
-
-func roleInstanceSetAllowsRollingProgress(ris *workloadsv1alpha2.RoleInstanceSet) bool {
-	if ris.Spec.Replicas == nil {
-		return false
-	}
-	if ris.Spec.UpdateStrategy.Partition == nil {
-		return true
-	}
-
-	partition, err := intstr.GetScaledValueFromIntOrPercent(
-		ris.Spec.UpdateStrategy.Partition,
-		int(*ris.Spec.Replicas),
-		true,
-	)
-	if err != nil {
-		return false
-	}
-	return int32(partition) < *ris.Spec.Replicas
 }
 
 // updateRbgSetV2 updates a v1alpha2 RoleBasedGroupSet with the given update function.

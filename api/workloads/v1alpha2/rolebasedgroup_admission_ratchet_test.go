@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
@@ -32,17 +33,56 @@ func templateWithoutContainers(name string) RoleTemplate {
 	return RoleTemplate{Name: name}
 }
 
+// TestRatchetKeysTheNegativePartitionViolationByRoleName covers a stored negative partition. The
+// ratchet compares violation text across updates, so an index-keyed violation would reject a role
+// whose position moved with its violation unchanged, and let a different role inherit the exemption
+// at the same position.
+func TestRatchetKeysTheNegativePartitionViolationByRoleName(t *testing.T) {
+	withNegativePartition := func(role RoleSpec) RoleSpec {
+		role.RolloutStrategy = &RolloutStrategy{
+			Type: RollingUpdateStrategyType,
+			RollingUpdate: &RollingUpdate{
+				Partition: ptr.To(intstr.FromInt32(-1)),
+			},
+		}
+		return role
+	}
+	stored := &RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "group"},
+		Spec: RoleBasedGroupSpec{Roles: []RoleSpec{
+			patternedRole("a"),
+			withNegativePartition(patternedRole("b")),
+		}},
+	}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
+	ctx := context.Background()
+
+	// Removing role a moves b to index zero. Its violation is the one already stored, so the update
+	// has to be admitted.
+	reordered := stored.DeepCopy()
+	reordered.Spec.Roles = []RoleSpec{reordered.Spec.Roles[1]}
+	_, err := validator.ValidateUpdate(ctx, stored, reordered)
+	require.NoError(t, err, "a role whose violation is unchanged must not be rejected because its index moved")
+
+	// A different role at the same index carrying the same invalid value is a new violation.
+	replaced := stored.DeepCopy()
+	replaced.Spec.Roles[1] = withNegativePartition(patternedRole("c"))
+	_, err = validator.ValidateUpdate(ctx, stored, replaced)
+	require.Error(t, err, "a newly invalid role must be rejected even at the index the stored one occupies")
+	require.Contains(t, err.Error(), `name="c"`)
+}
+
 func TestRatchetAllowsUpdatesToInvalidDiscoveryConfigVersions(t *testing.T) {
 	base := &RoleBasedGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: "group"},
-		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{{Name: "worker"}}},
+		Spec:       RoleBasedGroupSpec{Roles: []RoleSpec{patternedRole("worker")}},
 	}
 	oldRBG := base.DeepCopy()
 	oldRBG.SetDiscoveryConfigVersion(constants.DiscoveryConfigVersion("v2"))
 
 	updated := oldRBG.DeepCopy()
 	updated.Labels = map[string]string{"team": "a"}
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateUpdate(context.Background(), oldRBG, updated)
 	require.NoError(t, err, "a persisted invalid version must not block unrelated updates: %v", err)
 
@@ -72,7 +112,7 @@ func TestRatchetAllowsRBGSetUpdatesToInvalidDiscoveryConfigVersions(t *testing.T
 
 	updated := oldRBGS.DeepCopy()
 	updated.Labels = map[string]string{"team": "a"}
-	validator := &RoleBasedGroupSetValidator{EnableDeprecatedWorkloadTypes: true}
+	validator := &RoleBasedGroupSetValidator{}
 	_, err := validator.ValidateUpdate(context.Background(), oldRBGS, updated)
 	require.NoError(t, err, "a persisted invalid set version must not block unrelated updates: %v", err)
 
@@ -101,7 +141,7 @@ func TestRatchetAllowsPartialTemplateRepairs(t *testing.T) {
 	newRBG := oldRBG.DeepCopy()
 	newRBG.Spec.RoleTemplates[0].Template.Spec.Containers = []corev1.Container{{Name: "app"}}
 
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateUpdate(context.Background(), oldRBG, newRBG)
 	require.NoError(t, err, "remaining pre-existing violations must be ratcheted: %v", err)
 
@@ -131,7 +171,7 @@ func TestRatchetValidatesOldSnapshotWithItsOwnOwnership(t *testing.T) {
 	}
 
 	// Standalone with exclusions is valid on its own.
-	validator := &RoleBasedGroupValidator{EnableDeprecatedWorkloadTypes: true, Client: fake.NewClientBuilder().Build()}
+	validator := &RoleBasedGroupValidator{Client: fake.NewClientBuilder().Build()}
 	_, err := validator.ValidateCreate(context.Background(), standaloneWithExclusions())
 	require.NoError(t, err)
 

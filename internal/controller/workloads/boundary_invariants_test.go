@@ -1,0 +1,484 @@
+/*
+Copyright 2026 The RBG Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package workloads
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	constants "sigs.k8s.io/rbgs/api/workloads/constants"
+	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
+	"sigs.k8s.io/rbgs/pkg/scheduler"
+	"sigs.k8s.io/rbgs/pkg/scheduler/common"
+	"sigs.k8s.io/rbgs/pkg/utils"
+)
+
+// These tests state the invariants the coordinated rolling boundary has to hold, one per test, so a
+// derivation can be judged against them rather than against the arithmetic it replaced.
+//
+// Each drives the real entry point with a shaped RBG and child, so the same test can be run against
+// an older head and against the derivation.
+
+func boundaryFixture(t *testing.T, roles []workloadsv1alpha2.RoleSpec, rule workloadsv1alpha2.CoordinatedPolicyRule) (*RoleBasedGroupReconciler, *workloadsv1alpha2.RoleBasedGroup, *workloadsv1alpha2.CoordinatedPolicy) {
+	t.Helper()
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec:       workloadsv1alpha2.RoleBasedGroupSpec{Roles: roles},
+	}
+	policy := &workloadsv1alpha2.CoordinatedPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default"},
+		Spec:       workloadsv1alpha2.CoordinatedPolicySpec{Policies: []workloadsv1alpha2.CoordinatedPolicyRule{rule}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).Build()
+	return &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}, rbg, policy
+}
+
+// I3 - the band. After a round, no two coordinated roles differ by more than maxSkew updated
+// replicas, measured on the counts they render with.
+func TestInvariant_BandHoldsOnEveryRound(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	updated := map[string]int32{"a": 0, "b": 0}
+	partition := map[string]int32{"a": 0, "b": 0}
+	hash := "target"
+	for round := 1; round <= 6; round++ {
+		roleStatuses := []workloadsv1alpha2.RoleStatus{
+			{Name: "a", Replicas: 4, UpdatedReplicas: updated["a"], ReadyReplicas: 4},
+			{Name: "b", Replicas: 4, UpdatedReplicas: updated["b"], ReadyReplicas: 4},
+		}
+		childA := heldRoleInstanceSet(rbg, "a", hash, updated["a"])
+		childA.Spec.Replicas = replicas(4)
+		childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["a"]))
+		childB := heldRoleInstanceSet(rbg, "b", hash, updated["b"])
+		childB.Spec.Replicas = replicas(4)
+		childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["b"]))
+		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+		r.apiReader = r.client
+
+		strategies, err := r.CalculateRollingUpdateForAllCoordination(
+			context.Background(), rbg, policy, roleStatuses, nil, nil,
+			map[string]string{"a": hash, "b": hash}, nil,
+		)
+		require.NoError(t, err, "round %d", round)
+		for _, role := range []string{"a", "b"} {
+			require.NotNil(t, strategies[role].Partition, "round %d: %s has no partition", round, role)
+			partition[role] = strategies[role].Partition.IntVal
+			updated[role] = max(updated[role], 4-partition[role])
+		}
+		assert.LessOrEqual(t, abs32(updated["a"]-updated["b"]), skew.IntVal,
+			"round %d: skew between a (%d) and b (%d) exceeds maxSkew", round, updated["a"], updated["b"])
+	}
+}
+
+// I4 - liveness. With no pins, no unreadable input and a reachable band, a coordinated rollout of two
+// stateful roles finishes: every role reaches the full updated count in a bounded number of rounds.
+// This is the invariant the partition floor violated: it kept a role at the boundary its child
+// rendered with, which for a role that had updated nothing is the full count, so the pair froze.
+func TestInvariant_SerialRolloutOfTwoStatefulRolesFinishes(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	updated := map[string]int32{"a": 0, "b": 0}
+	partition := map[string]int32{"a": 0, "b": 0}
+	hash := "target"
+	finished := false
+	for round := 1; round <= 12 && !finished; round++ {
+		roleStatuses := []workloadsv1alpha2.RoleStatus{
+			{Name: "a", Replicas: 4, UpdatedReplicas: updated["a"], ReadyReplicas: 4},
+			{Name: "b", Replicas: 4, UpdatedReplicas: updated["b"], ReadyReplicas: 4},
+		}
+		childA := heldRoleInstanceSet(rbg, "a", hash, updated["a"])
+		childA.Spec.Replicas = replicas(4)
+		childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["a"]))
+		childB := heldRoleInstanceSet(rbg, "b", hash, updated["b"])
+		childB.Spec.Replicas = replicas(4)
+		childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["b"]))
+		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+		r.apiReader = r.client
+
+		strategies, err := r.CalculateRollingUpdateForAllCoordination(
+			context.Background(), rbg, policy, roleStatuses, nil, nil,
+			map[string]string{"a": hash, "b": hash}, nil,
+		)
+		require.NoError(t, err, "round %d", round)
+		for _, role := range []string{"a", "b"} {
+			require.NotNil(t, strategies[role].Partition, "round %d: %s has no partition", round, role)
+			partition[role] = strategies[role].Partition.IntVal
+			updated[role] = max(updated[role], 4-partition[role])
+		}
+		finished = updated["a"] == 4 && updated["b"] == 4
+	}
+	assert.True(t, finished,
+		"the rollout has to finish: after 12 rounds a is at %d of 4 and b at %d of 4", updated["a"], updated["b"])
+}
+
+// I2 - no rollback, and no release. Two things: a role never loses an instance it already updated,
+// and a role whose band has no headroom does not advance while the role it is paced against stands
+// still. Monotonicity alone cannot see the second, which is the shape the two Musts cite: the hold
+// was released and the role advanced on top of the instances it already had.
+func TestInvariant_RolloutNeverRollsBackOrReleasesTheHold(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	// b never advances: its child keeps the partition it was given and reports nothing updated, so
+	// the pair sits at the skew limit from the first round the band lets a move.
+	updated := map[string]int32{"a": 0, "b": 0}
+	partition := map[string]int32{"a": 0, "b": 0}
+	hash := "target"
+	for round := 1; round <= 6; round++ {
+		roleStatuses := []workloadsv1alpha2.RoleStatus{
+			{Name: "a", Replicas: 4, UpdatedReplicas: updated["a"], ReadyReplicas: 4},
+			{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+		}
+		childA := heldRoleInstanceSet(rbg, "a", hash, updated["a"])
+		childA.Spec.Replicas = replicas(4)
+		childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["a"]))
+		childB := heldRoleInstanceSet(rbg, "b", hash, 0)
+		childB.Spec.Replicas = replicas(4)
+		childB.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(partition["b"]))
+		r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+		r.apiReader = r.client
+
+		strategies, err := r.CalculateRollingUpdateForAllCoordination(
+			context.Background(), rbg, policy, roleStatuses, nil, nil,
+			map[string]string{"a": hash, "b": hash}, nil,
+		)
+		require.NoError(t, err, "round %d", round)
+		require.NotNil(t, strategies["a"].Partition, "round %d: a has no partition", round)
+		partition["a"] = strategies["a"].Partition.IntVal
+		if strategies["b"].Partition != nil {
+			partition["b"] = strategies["b"].Partition.IntVal
+		}
+		previous := updated["a"]
+		updated["a"] = max(updated["a"], 4-partition["a"])
+		assert.GreaterOrEqual(t, updated["a"], previous,
+			"round %d: a lost an instance it had already updated (%d -> %d)", round, previous, updated["a"])
+		assert.LessOrEqual(t, updated["a"], updated["b"]+skew.IntVal,
+			"round %d: a advanced to %d while b stands at %d, past the skew the rule allows",
+			round, updated["a"], updated["b"])
+	}
+	assert.Equal(t, int32(1), updated["a"],
+		"a has to reach the one instance the band allows against a stalled b and then hold there, not advance round after round")
+}
+
+// I5 - unknown progress. A child whose status has not caught up with its own generation does not
+// establish that the role has updated nothing: the boundary it renders with is the hold to keep, and
+// recomputing a hold from a zero count releases it.
+func TestInvariant_UnknownProgressKeepsTheHoldTheChildRendersWith(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(2)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	// a renders four replicas with a partition of three and has been given a new generation, so its
+	// status still describes the previous one and says nothing about the rollout it just started.
+	childA := heldRoleInstanceSet(rbg, "a", "target", 0)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childA.Generation = 4
+	childA.Status.ObservedGeneration = 3
+	childB := heldRoleInstanceSet(rbg, "b", "target", 0)
+	childB.Spec.Replicas = replicas(4)
+	r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+	r.apiReader = r.client
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+	}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil,
+		map[string]string{"a": "target", "b": "target"}, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Equal(t, int32(3), strategies["a"].Partition.IntVal,
+		"the boundary has to stay at the one the child renders with instead of being recomputed from a count that has not caught up")
+}
+
+// I1 - retained updated positions. A stateful role that already updated an ordinal keeps it when the
+// boundary moves past it on a scale-up: the ordinal sits below the new boundary and stays updated.
+func TestInvariant_RetainedUpdatedOrdinalSurvivesAScaleUp(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(2)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{
+				MaxSkew:         &skew,
+				ParallelAdvance: ptr.To(true),
+			},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(8)},
+	}, rule)
+
+	// a is observed at one of four with ordinal three updated, and is scaled to eight; b has not
+	// moved. The boundary for a has to leave ordinal three updated.
+	childA := heldRoleInstanceSet(rbg, "a", "target", 1)
+	childA.Spec.Replicas = replicas(4)
+	childA.Spec.UpdateStrategy.Partition = ptr.To(intstr.FromInt32(3))
+	childB := heldRoleInstanceSet(rbg, "b", "target", 0)
+	childB.Spec.Replicas = replicas(8)
+	r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+	r.apiReader = r.client
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+		{Name: "b", Replicas: 8, UpdatedReplicas: 0, ReadyReplicas: 8},
+	}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, map[string]int32{"a": 8},
+		map[string]string{"a": "target", "b": "target"}, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["a"].Partition)
+	assert.Greater(t, strategies["a"].Partition.IntVal, int32(3),
+		"the boundary has to sit above ordinal three so the ordinal the role already updated stays updated")
+}
+
+// I7 - scoped failure. A role whose template patch cannot be merged does not change the partition of
+// a role that has no such patch: the failure belongs to the role that owns it.
+func TestInvariant_UnmergeablePatchDoesNotBlockAnotherRole(t *testing.T) {
+	replicas := func(n int32) *int32 { return &n }
+	skew := intstr.FromInt32(1)
+	rule := workloadsv1alpha2.CoordinatedPolicyRule{
+		Name:  "rule",
+		Roles: []string{"a", "b"},
+		Strategy: workloadsv1alpha2.CoordinatedPolicyStrategy{
+			RollingUpdate: &workloadsv1alpha2.RollingUpdateCoordinationStrategy{MaxSkew: &skew},
+		},
+	}
+	r, rbg, policy := boundaryFixture(t, []workloadsv1alpha2.RoleSpec{
+		{Name: "a", Replicas: replicas(4)},
+		{Name: "b", Replicas: replicas(4)},
+	}, rule)
+
+	childA := heldRoleInstanceSet(rbg, "a", "target", 0)
+	childA.Spec.Replicas = replicas(4)
+	childB := heldRoleInstanceSet(rbg, "b", "target", 0)
+	childB.Spec.Replicas = replicas(4)
+	r.client = fake.NewClientBuilder().WithScheme(r.scheme).WithObjects(childA, childB).Build()
+	r.apiReader = r.client
+
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 0, ReadyReplicas: 4},
+	}
+	strategies, err := r.CalculateRollingUpdateForAllCoordination(
+		context.Background(), rbg, policy, roleStatuses, nil, nil,
+		map[string]string{"a": "target", "b": "target"}, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, strategies["b"].Partition,
+		"role b has to keep its strategy when role a is the one with the problem")
+}
+
+// I6 - decoration evidence. A child that carries the pod-group marker is not thereby shown to
+// render the scheduling fields this controller would write now. Both plugins inject schedulerName
+// into every role in the group, in-gang or not, so a role the gang leaves out has no marker to
+// compare while its schedulerName was injected all the same, and a child rendered while a different
+// plugin or profile was configured keeps its marker with a stale name under it.
+func TestInvariant_GangMarkerAloneDoesNotEstablishTheSchedulingFields(t *testing.T) {
+	rbg := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+	}
+	role := &workloadsv1alpha2.RoleSpec{Name: "a"}
+	// An empty Roles set covers every role, which is the shape the legacy annotation resolves to.
+	strategy := &common.GangStrategy{}
+	ris := heldRoleInstanceSet(rbg, "a", "target", 0)
+	ris.Spec.RoleInstanceTemplate.Components = []workloadsv1alpha2.RoleInstanceComponent{{
+		Name: "component0",
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{scheduler.VolcanoPodGroupAnnotationKey: rbg.Name},
+			},
+			Spec: corev1.PodSpec{SchedulerName: "volcano"},
+		},
+	}}
+	assert.False(t, gangDecorationMismatch(role, ris, strategy, "volcano", true),
+		"a child carrying the marker and the schedulerName the plugin writes is not a mismatch")
+
+	// The same child, rendered while the controller ran a different plugin: the marker is still
+	// there, and the field it would render with now is not.
+	ris.Spec.RoleInstanceTemplate.Components[0].Template.Spec.SchedulerName = "scheduler-plugins-scheduler"
+	assert.True(t, gangDecorationMismatch(role, ris, strategy, "volcano", true),
+		"the marker cannot establish the scheduling fields when the schedulerName differs")
+
+	// A plugin that injects no schedulerName leaves the field to the cluster and the role template,
+	// so it is not evidence of a change either way.
+	assert.False(t, gangDecorationMismatch(role, ris, strategy, "", false),
+		"nothing was injected, so the schedulerName is not the controller's to compare")
+}
+
+// I1, at the revision boundary: switching a role from an inline template to a shared one that
+// renders the same Pod template is not a template change. The projection has to credit the progress
+// the child already made instead of reading its label as the previous template's.
+func TestInvariant_TemplateFormSwitchKeepsTheCreditedProgress(t *testing.T) {
+	ctx := context.Background()
+	podTemplate := func(image string) *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: image}}},
+		}
+	}
+	inline := &workloadsv1alpha2.RoleBasedGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp", Namespace: "default", UID: "uid-1"},
+		Spec: workloadsv1alpha2.RoleBasedGroupSpec{Roles: []workloadsv1alpha2.RoleSpec{
+			{Name: "a", Replicas: ptr.To(int32(4)), Pattern: workloadsv1alpha2.Pattern{
+				StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+					TemplateSource: workloadsv1alpha2.TemplateSource{Template: podTemplate("nginx:v1")},
+				},
+			}},
+			{Name: "b", Replicas: ptr.To(int32(4)), Pattern: workloadsv1alpha2.Pattern{
+				StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+					TemplateSource: workloadsv1alpha2.TemplateSource{Template: podTemplate("nginx:v1")},
+				},
+			}},
+		}},
+	}
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, workloadsv1alpha2.AddToScheme(scheme))
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(inline).Build()
+
+	inlineRevision, err := utils.NewRevision(ctx, cli, inline, nil)
+	require.NoError(t, err)
+	require.NoError(t, cli.Create(ctx, inlineRevision))
+	inlineHashes, err := utils.GetRolesRevisionHash(inlineRevision)
+	require.NoError(t, err)
+
+	// The same group, written the other way: both roles reference one shared template whose Pod
+	// template is the one they carried inline.
+	switched := inline.DeepCopy()
+	switched.Spec.RoleTemplates = []workloadsv1alpha2.RoleTemplate{{Name: "shared", Template: *podTemplate("nginx:v1")}}
+	for i := range switched.Spec.Roles {
+		switched.Spec.Roles[i].Pattern = workloadsv1alpha2.Pattern{
+			StandalonePattern: &workloadsv1alpha2.StandalonePattern{
+				TemplateSource: workloadsv1alpha2.TemplateSource{TemplateRef: &workloadsv1alpha2.TemplateRef{Name: "shared"}},
+			},
+		}
+	}
+	switchedRevision, err := utils.NewRevision(ctx, cli, switched, inlineRevision)
+	require.NoError(t, err)
+	switchedHashes, err := utils.GetRolesRevisionHash(switchedRevision)
+	require.NoError(t, err)
+	switchedProjection, err := utils.GetRolesTemplateHash(switchedRevision)
+	require.NoError(t, err)
+	require.NotEqual(t, inlineHashes["a"], switchedHashes["a"],
+		"the persisted label covers the form the role was written in, so the switch moves it")
+
+	// Both children still render the inline label, and both are one of four into the rollout.
+	children := map[string]*workloadsv1alpha2.RoleInstanceSet{}
+	for _, name := range []string{"a", "b"} {
+		role := &workloadsv1alpha2.RoleSpec{Name: name}
+		children[name] = &workloadsv1alpha2.RoleInstanceSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       switched.GetWorkloadName(role),
+				Namespace:  switched.Namespace,
+				Generation: 2,
+				Labels:     map[string]string{fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, name): inlineHashes[name]},
+			},
+			Spec: workloadsv1alpha2.RoleInstanceSetSpec{Replicas: ptr.To(int32(4))},
+			Status: workloadsv1alpha2.RoleInstanceSetStatus{
+				ObservedGeneration: 2, Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4,
+			},
+		}
+	}
+	roleStatuses := []workloadsv1alpha2.RoleStatus{
+		{Name: "a", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+		{Name: "b", Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 4},
+	}
+
+	r := &RoleBasedGroupReconciler{client: cli, apiReader: cli, scheme: scheme}
+	progress := r.progressAtTargetRevision(ctx, switched, roleStatuses, children, switchedHashes, switchedProjection)
+	for _, name := range []string{"a", "b"} {
+		require.True(t, progress[name].known, "role %s: the child's status describes what it renders", name)
+		assert.Equal(t, int32(1), progress[name].updated,
+			"role %s: the instance it already updated is progress toward the template it still renders, whichever form the role is written in", name)
+	}
+}
+
+func abs32(v int32) int32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+var _ = appsv1.ControllerRevision{}

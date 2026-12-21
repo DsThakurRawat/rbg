@@ -24,7 +24,7 @@ spec:
   versions:
   - deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 ClusterEngineRuntimeProfile is
-      deprecated and will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 ClusterEngineRuntimeProfile
+      deprecated and no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 ClusterEngineRuntimeProfile
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -4469,7 +4469,7 @@ spec:
                 type: integer
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       status: {}
@@ -8999,8 +8999,9 @@ spec:
                               - type: integer
                               - type: string
                               description: |-
-                                MaxSkew is the maximum allowed skew between the update progress of different roles.
-                                Can be an absolute number (e.g., 5) or a percentage (e.g., "10%").
+                                MaxSkew bounds a follower's progress against the slowest role's observed count. A number
+                                is a replica count, a percentage a share of a role's replicas; the bound is per role, not
+                                a cap on the spread.
                               x-kubernetes-int-or-string: true
                             maxUnavailable:
                               anyOf:
@@ -9010,6 +9011,12 @@ spec:
                                 MaxUnavailable is the maximum number of replicas that can be unavailable during the update.
                                 Can be an absolute number or a percentage.
                               x-kubernetes-int-or-string: true
+                            parallelAdvance:
+                              description: |-
+                                ParallelAdvance lets roles advance together within maxSkew, and only changes pacing when
+                                maxSkew is set; without a band every role already advances on its own budget. Off by
+                                default.
+                              type: boolean
                             partition:
                               anyOf:
                               - type: integer
@@ -9028,8 +9035,9 @@ spec:
                               - type: integer
                               - type: string
                               description: |-
-                                MaxSkew is the maximum allowed skew between the scaling progress of different roles.
-                                Can be an absolute number (e.g., 5) or a percentage (e.g., "10%").
+                                MaxSkew is the maximum skew allowed between roles' scaling progress. A
+                                percentage like "10%" (0-100%) parsed by strconv.ParseFloat, hex included.
+                                Rejected on write; stored values stay updatable.
                               x-kubernetes-int-or-string: true
                             progression:
                               default: OrderScheduled
@@ -9183,7 +9191,7 @@ spec:
       type: date
     deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 RoleBasedGroup is deprecated and
-      will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroup
+      no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroup
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -25808,7 +25816,7 @@ spec:
             - roleStatuses
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       status: {}
@@ -34876,8 +34884,8 @@ spec:
                               && self.type != ''None'')'
                         sharedServiceSelection:
                           description: |-
-                            SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-                            role resolves to LeaderOnly and any other workload type resolves to All.
+                            SharedServiceSelection indicates the service policy of the role. When unset, the role
+                            resolves to LeaderOnly under leaderWorkerPattern and All without it.
                           enum:
                           - All
                           - LeaderOnly
@@ -50101,7 +50109,7 @@ spec:
       type: date
     deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 RoleBasedGroupScalingAdapter is
-      deprecated and will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupScalingAdapter
+      deprecated and no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupScalingAdapter
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -50174,7 +50182,7 @@ spec:
                 type: string
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       scale:
@@ -50321,7 +50329,7 @@ spec:
       type: date
     deprecated: true
     deprecationWarning: workloads.x-k8s.io/v1alpha1 RoleBasedGroupSet is deprecated
-      and will be removed in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupSet
+      and no longer served in 0.10.0; use workloads.x-k8s.io/v1alpha2 RoleBasedGroupSet
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -67185,7 +67193,7 @@ spec:
                 type: integer
             type: object
         type: object
-    served: true
+    served: false
     storage: false
     subresources:
       scale:
@@ -76528,8 +76536,8 @@ spec:
                                       && self.type != ''None'')'
                                 sharedServiceSelection:
                                   description: |-
-                                    SharedServiceSelection indicates the service policy of the role. When unset, a RoleInstanceSet
-                                    role resolves to LeaderOnly and any other workload type resolves to All.
+                                    SharedServiceSelection indicates the service policy of the role. When unset, the role
+                                    resolves to LeaderOnly under leaderWorkerPattern and All without it.
                                   enum:
                                   - All
                                   - LeaderOnly
@@ -99122,6 +99130,32 @@ spec:
                     recreate policy
                   rule: '!has(self.maxGroupRestarts) || (has(self.type) && self.type
                     != ''None'')'
+              updatePolicy:
+                description: |-
+                  UpdatePolicy is the controller-owned policy snapshot stamped by the
+                  owning RoleInstanceSet controller; direct writes are overwritten.
+                properties:
+                  inPlaceUpdatePolicy:
+                    description: InPlaceUpdatePolicy configures in-place Pod updates.
+                    properties:
+                      gracePeriodSeconds:
+                        description: |-
+                          GracePeriodSeconds is the timespan between setting the Pod status to
+                          not-ready and updating container images in the Pod spec. It is only used
+                          when Pods are updated in place.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                    type: object
+                  type:
+                    description: |-
+                      Type selects the Pod update behavior for this RoleInstance.
+                      Default is InPlaceIfPossible.
+                    enum:
+                    - InPlaceIfPossible
+                    - RecreatePod
+                    type: string
+                type: object
             required:
             - components
             type: object
@@ -99243,6 +99277,12 @@ spec:
                         description: ImageID is the container's baseline ImageID;
                           a later image change grants +1 restart.
                         type: string
+                      podUID:
+                        description: |-
+                          PodUID identifies the Pod incarnation the baseline was recorded for;
+                          an empty value marks a baseline recorded before this field existed and
+                          keeps the legacy keep behavior.
+                        type: string
                       restartCount:
                         description: RestartCount is the container's baseline RestartCount
                           (pre-update or first-Ready).
@@ -99307,6 +99347,12 @@ spec:
                       imageID:
                         description: ImageID is the container's baseline ImageID;
                           a later image change grants +1 restart.
+                        type: string
+                      podUID:
+                        description: |-
+                          PodUID identifies the Pod incarnation the baseline was recorded for;
+                          an empty value marks a baseline recorded before this field existed and
+                          keeps the legacy keep behavior.
                         type: string
                       restartCount:
                         description: RestartCount is the container's baseline RestartCount
@@ -99707,25 +99753,29 @@ spec:
               rolloutReplacementState:
                 description: |-
                   RolloutReplacementState protects existing surge while early-rollback base
-                  replacements are in flight, including across controller restarts.
+                  transitions — in-place spec moves or replacements — are in flight,
+                  including across controller restarts.
                 properties:
                   partition:
                     description: |-
                       Partition is the inclusive lower ordinal bound of the recorded scope.
-                      It starts at the resolved partition and can decrease for additional replacements.
+                      It starts at the resolved partition and can decrease for additional
+                      transition work.
                     format: int32
                     minimum: 0
                     type: integer
                   replicas:
                     description: |-
                       Replicas is the exclusive upper ordinal bound of the recorded scope.
-                      It starts at the desired replica count and can increase for additional replacements.
+                      It starts at the desired replica count and can increase for additional
+                      transition work.
                     format: int32
                     minimum: 0
                     type: integer
                   updateRevision:
-                    description: UpdateRevision is the revision that the replacements
-                      must reach.
+                    description: |-
+                      UpdateRevision is the revision that the protected base transitions must
+                      reach, whether they are in-place spec moves or replacements.
                     minLength: 1
                     type: string
                 required:
@@ -99860,8 +99910,6 @@ rules:
   - apps
   resources:
   - controllerrevisions
-  - deployments
-  - statefulsets
   verbs:
   - create
   - delete
@@ -99874,18 +99922,9 @@ rules:
   - apps
   resources:
   - controllerrevisions/status
-  - deployments/status
-  - statefulsets/status
   verbs:
   - get
   - patch
-  - update
-- apiGroups:
-  - apps
-  resources:
-  - deployments/finalizers
-  - statefulsets/finalizers
-  verbs:
   - update
 - apiGroups:
   - authentication.k8s.io
@@ -99911,26 +99950,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - scheduling.volcano.sh
   - scheduling.x-k8s.io
@@ -99958,9 +99977,6 @@ rules:
   - workloads.x-k8s.io
   resources:
   - clusterengineruntimeprofiles/status
-  - coordinatedpolicies/status
-  - instances/status
-  - instancesets/status
   - rolebasedgroups/status
   - rolebasedgroupscalingadapters/status
   - rolebasedgroupsets/status
@@ -99975,8 +99991,13 @@ rules:
   - workloads.x-k8s.io
   resources:
   - coordinatedpolicies
-  - instances
-  - instancesets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - workloads.x-k8s.io
+  resources:
   - rolebasedgroups
   - rolebasedgroupscalingadapters
   - rolebasedgroupsets
@@ -99994,7 +100015,6 @@ rules:
 - apiGroups:
   - workloads.x-k8s.io
   resources:
-  - instancesets/finalizers
   - rolebasedgroups/finalizers
   - rolebasedgroupsets/finalizers
   - rolebasedgroupwarmups/finalizers
@@ -100087,14 +100107,8 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: rolebasedgroup/rbgs-controller:v0.9.0-f19ec8a4
+        image: rolebasedgroup/rbgs-controller:v0.10.0-90a23da2
         imagePullPolicy: IfNotPresent
-        lifecycle:
-          preStop:
-            exec:
-              command:
-              - /bin/sleep
-              - "5"
         livenessProbe:
           httpGet:
             path: /healthz
@@ -100115,8 +100129,21 @@ spec:
           requests:
             cpu: 100m
             memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       serviceAccountName: rbgs-controller-sa
-      terminationGracePeriodSeconds: 35
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:
@@ -100125,6 +100152,9 @@ spec:
         maxSkew: 1
         topologyKey: kubernetes.io/hostname
         whenUnsatisfiable: ScheduleAnyway
+      volumes:
+      - emptyDir: {}
+        name: tmp
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

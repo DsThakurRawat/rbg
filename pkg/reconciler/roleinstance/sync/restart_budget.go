@@ -40,9 +40,10 @@ import (
 
 // GroupRestartBudgetExceeded is the reason reported by the RI circuit breaker.
 const (
-	GroupRestartBudgetExceeded = constants.ProgressingReasonGroupRestartBudgetExceeded
+	GroupRestartBudgetExceeded = workloadsv1alpha2.ReasonGroupRestartBudgetExceeded
 	// GroupRestartBudgetMessage is shared by computed and persisted conditions.
-	GroupRestartBudgetMessage = "Automatic group recovery exhausted; annotate this RoleInstance with rbg.workloads.x-k8s.io/recover=true to recover"
+	GroupRestartBudgetMessage = "Automatic group recovery exhausted; annotate this RoleInstance with " +
+		constants.RoleInstanceRecoverAnnotationKey + "=true to recover"
 	// GroupRestartBudgetRecovered is emitted after an exhausted budget is reset.
 	GroupRestartBudgetRecovered = "GroupRestartBudgetRecovered"
 	// RestartBudgetRequeueAfter is a safety backstop; RI/Pod watches drive normal progress.
@@ -51,6 +52,8 @@ const (
 	recoveryAnnotationValue       = "true"
 	restartPolicyTriggeredReason  = "RestartPolicyTriggered"
 	restartPolicyTriggeredMessage = "Instance is being recreated due to restart policy"
+	restartCompletedReason        = "RestartCompleted"
+	groupRecoveryRestartMessage   = "Group restart budget recovered; waiting for the recreated group to become Ready"
 )
 
 var errRestartBudgetGenerationChanged = errors.New("RoleInstance generation changed while evaluating restart budget")
@@ -100,12 +103,30 @@ func copyRestartBudgetStatus(to, from *workloadsv1alpha2.RoleInstance) {
 	to.Status.RestartBudgetExhausted = from.Status.RestartBudgetExhausted
 }
 
+// hasExhaustedBudgetConditions reports whether persisted conditions still carry
+// budget-owned facts after a reset.
+func hasExhaustedBudgetConditions(instance *workloadsv1alpha2.RoleInstance) bool {
+	return slices.ContainsFunc(instance.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return (cond.Type == workloadsv1alpha2.RoleInstanceReady ||
+			cond.Type == workloadsv1alpha2.RoleInstanceProgressing) &&
+			cond.Reason == GroupRestartBudgetExceeded
+	})
+}
+
+// removeExhaustedBudgetConditions drops the budget-owned Ready and Progressing
+// facts; the generic status writer recomputes both from live Pod state.
+func removeExhaustedBudgetConditions(instance *workloadsv1alpha2.RoleInstance) {
+	instance.Status.Conditions = slices.DeleteFunc(instance.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return (cond.Type == workloadsv1alpha2.RoleInstanceReady ||
+			cond.Type == workloadsv1alpha2.RoleInstanceProgressing) &&
+			cond.Reason == GroupRestartBudgetExceeded
+	})
+}
+
 func setBudgetCondition(instance *workloadsv1alpha2.RoleInstance, typ workloadsv1alpha2.RoleInstanceConditionType, status v1.ConditionStatus) {
 	condition := workloadsv1alpha2.RoleInstanceCondition{Type: typ, Status: status,
-		Reason: GroupRestartBudgetExceeded, Message: GroupRestartBudgetMessage, LastTransitionTime: metav1.Now()}
-	if typ == workloadsv1alpha2.RoleInstanceProgressing {
-		condition.ObservedGeneration = instance.Generation
-	}
+		Reason: GroupRestartBudgetExceeded, Message: GroupRestartBudgetMessage, LastTransitionTime: metav1.Now(),
+		ObservedGeneration: instance.Generation}
 	for i := range instance.Status.Conditions {
 		if instance.Status.Conditions[i].Type == typ {
 			if instance.Status.Conditions[i].Status == status {
@@ -120,16 +141,27 @@ func setBudgetCondition(instance *workloadsv1alpha2.RoleInstance, typ workloadsv
 
 // EnforceRestartBudgetConditions is also used by the generic status writer after
 // merging the LIVE budget state, so a stale readiness calculation cannot unfreeze
-// an exhausted RI. The budget controller is the sole owner of Degraded.
+// an exhausted RI or reclassify it as repair activity. After a reset, it drops the
+// budget-owned Ready and Progressing facts so a stale snapshot cannot resurrect
+// them. The budget controller is the sole owner of Degraded.
 func EnforceRestartBudgetConditions(instance *workloadsv1alpha2.RoleInstance) {
 	if !instance.Status.RestartBudgetExhausted {
+		removeExhaustedBudgetConditions(instance)
 		return
 	}
 	// Keep a more specific drain-progress message written by the budget
 	// lifecycle when generic status calculation enforces suppression again.
-	if !slices.ContainsFunc(instance.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+	if slices.ContainsFunc(instance.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
 		return cond.Type == workloadsv1alpha2.RoleInstanceDegraded && cond.Status == v1.ConditionTrue && cond.Reason == GroupRestartBudgetExceeded
 	}) {
+		for i := range instance.Status.Conditions {
+			if instance.Status.Conditions[i].Type == workloadsv1alpha2.RoleInstanceDegraded &&
+				instance.Status.Conditions[i].Status == v1.ConditionTrue &&
+				instance.Status.Conditions[i].Reason == GroupRestartBudgetExceeded {
+				instance.Status.Conditions[i].ObservedGeneration = instance.Generation
+			}
+		}
+	} else {
 		setBudgetCondition(instance, workloadsv1alpha2.RoleInstanceDegraded, v1.ConditionTrue)
 	}
 	setBudgetCondition(instance, workloadsv1alpha2.RoleInstanceReady, v1.ConditionFalse)
@@ -159,6 +191,23 @@ func prepareGroupRestartBudget(instance *workloadsv1alpha2.RoleInstance, selecte
 		instance.Status.GroupRestartCount++
 	}
 	return true
+}
+
+// finishBudgetMetadataCleanup finishes a committed reset, including legacy
+// cleanup owners acquired before the first exhaustion.
+func (c *realControl) finishBudgetMetadataCleanup(ctx context.Context, instance, fresh *workloadsv1alpha2.RoleInstance) (bool, error) {
+	if hasExhaustedBudgetConditions(fresh) {
+		base := fresh.DeepCopy()
+		removeExhaustedBudgetConditions(fresh)
+		if err := c.patchBudgetStatus(ctx, fresh, base); err != nil {
+			return true, err
+		}
+	}
+	syncRestartingConditionFromFresh(instance, fresh)
+	if err := c.releaseBudgetOwner(ctx, fresh); err != nil {
+		return true, err
+	}
+	return true, c.clearRecoveryAnnotation(ctx, fresh)
 }
 
 func (c *realControl) readBudgetInstance(ctx context.Context, instance *workloadsv1alpha2.RoleInstance) (*workloadsv1alpha2.RoleInstance, error) {
@@ -320,13 +369,7 @@ func (c *realControl) reconcileRestartBudget(ctx context.Context, instance *work
 	}
 	if !fresh.Status.RestartBudgetExhausted && (fresh.Annotations[constants.RoleInstanceRecoverAnnotationKey] == recoveryAnnotationValue ||
 		slices.Contains(fresh.Finalizers, constants.GroupRestartBudgetCleanupFinalizer)) {
-		// Finish metadata cleanup after a committed reset, including legacy
-		// cleanup owners acquired before the first exhaustion.
-		syncRestartingConditionFromFresh(instance, fresh)
-		if err := c.releaseBudgetOwner(ctx, fresh); err != nil {
-			return true, err
-		}
-		return true, c.clearRecoveryAnnotation(ctx, fresh)
+		return c.finishBudgetMetadataCleanup(ctx, instance, fresh)
 	}
 	if selectedRevision == "" {
 		return true, fmt.Errorf("restart budget requires a selected ControllerRevision")
@@ -421,6 +464,16 @@ func (c *realControl) migrateGroupRestartRevision(ctx context.Context, instance,
 	return nil
 }
 
+// IsCompletedRestartCondition reports whether cond is a completed Restarting
+// condition (False/RestartCompleted). Both a regular budgeted wave and budget
+// recovery record it from a live read, ahead of the Pod informer, and it must
+// survive until a group created after it becomes Ready. The match is on Type,
+// Status and Reason only, so rewording either message does not change it.
+func IsCompletedRestartCondition(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+	return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Status == v1.ConditionFalse &&
+		cond.Reason == restartCompletedReason
+}
+
 // resetRestartBudget commits a new topology budget after any exhausted group
 // has drained. A non-exhausted revision change leaves the wave/backoff intact.
 func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *workloadsv1alpha2.RoleInstance, recovering bool, selectedRevision string) error {
@@ -429,18 +482,20 @@ func (c *realControl) resetRestartBudget(ctx context.Context, instance, fresh *w
 	fresh.Status.GroupRestartRevision = groupRestartRevision(fresh, selectedRevision)
 	fresh.Status.GroupRestartCount = 0
 	fresh.Status.RestartBudgetExhausted = false
+	removeExhaustedBudgetConditions(fresh)
 	fresh.Status.Conditions = slices.DeleteFunc(fresh.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		// Degraded and an exhausted Restarting wave belong to the budget lifecycle.
 		return cond.Type == workloadsv1alpha2.RoleInstanceDegraded ||
-			(wasExhausted && cond.Type == workloadsv1alpha2.RoleInstanceRestarting) ||
-			(cond.Type == workloadsv1alpha2.RoleInstanceProgressing && cond.Reason == GroupRestartBudgetExceeded)
+			(wasExhausted && cond.Type == workloadsv1alpha2.RoleInstanceRestarting)
 	})
-	// The old group has drained, but a new group has not been created yet.
-	// Keep Ready=False without advertising an exhaustion that we just cleared.
-	for i := range fresh.Status.Conditions {
-		cond := &fresh.Status.Conditions[i]
-		if cond.Type == workloadsv1alpha2.RoleInstanceReady && cond.Reason == GroupRestartBudgetExceeded {
-			cond.Reason, cond.Message = "PodsNotReady", "NotReady"
-		}
+	if wasExhausted {
+		// The exhausted group is gone and a new one is about to be created. Record
+		// that as a completed wave, which stays until the new group is Ready, so
+		// its members are not taken for lost while they are still being created.
+		fresh.Status.Conditions = append(fresh.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
+			Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse,
+			LastTransitionTime: metav1.Now(), Reason: restartCompletedReason, Message: groupRecoveryRestartMessage,
+		})
 	}
 	// Preserve the old accepted wave and backoff on a non-exhausted revision
 	// change; #573 absorbs the controller's own Terminating-member triggers.

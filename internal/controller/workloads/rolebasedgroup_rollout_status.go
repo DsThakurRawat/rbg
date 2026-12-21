@@ -20,19 +20,15 @@ import (
 	"context"
 	"fmt"
 
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
-	lwspod "sigs.k8s.io/lws/pkg/utils/pod"
-	lwsrevision "sigs.k8s.io/lws/pkg/utils/revision"
 	"sigs.k8s.io/rbgs/api/workloads/constants"
 	workloadsv1alpha2 "sigs.k8s.io/rbgs/api/workloads/v1alpha2"
 	inplaceinstance "sigs.k8s.io/rbgs/pkg/inplace/instance"
 	"sigs.k8s.io/rbgs/pkg/inplace/instance/inplaceupdate"
+	"sigs.k8s.io/rbgs/pkg/reconciler"
 	risutils "sigs.k8s.io/rbgs/pkg/reconciler/roleinstanceset/statelessmode/utils"
 )
 
@@ -65,57 +61,103 @@ func (r *RoleBasedGroupReconciler) finalizeRolloutStatus(
 	return r.applyGroupStatus(ctx, rbg, false)
 }
 
-// targetRoleWorkload uses uncached reads: cached capacity counts may describe the
+// targetRoleInstanceSet uses uncached reads: cached capacity counts may describe the
 // previous revision even after the RBG has observed a new generation.
-func (r *RoleBasedGroupReconciler) targetRoleWorkload(
+//
+// v0.10.0 reconciles only RoleInstanceSet; preCheck rejects every other workload
+// kind before the status path runs. The kind guard below stays as a fail-safe for
+// a hypothetical caller that skips preCheck, rather than silently reporting an
+// unknown workload as complete.
+func (r *RoleBasedGroupReconciler) targetRoleInstanceSet(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
-) (client.Object, error) {
-	var workload client.Object
-	switch role.GetWorkloadSpec().Kind {
-	case "RoleInstanceSet":
-		workload = &workloadsv1alpha2.RoleInstanceSet{}
-	case "Deployment":
-		workload = &appsv1.Deployment{}
-	case "StatefulSet":
-		workload = &appsv1.StatefulSet{}
-	case "LeaderWorkerSet":
-		workload = &lwsv1.LeaderWorkerSet{}
-	default:
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	return r.targetRoleInstanceSetWith(ctx, r.apiReader, rbg, role, expectedHash)
+}
+
+// targetRoleInstanceSetWith is the same lookup against a caller-chosen reader, so a path that
+// holds no uncached reader can still ask which revision a role's child carries.
+func (r *RoleBasedGroupReconciler) targetRoleInstanceSetWith(
+	ctx context.Context, reader client.Reader, rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec, expectedHash string,
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	if role.GetWorkloadSpec().Kind != "RoleInstanceSet" {
 		return nil, fmt.Errorf("unsupported rollout workload kind %q", role.GetWorkloadSpec().Kind)
 	}
+	ris := &workloadsv1alpha2.RoleInstanceSet{}
 	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
-	if err := r.apiReader.Get(ctx, key, workload); err != nil {
+	if err := reader.Get(ctx, key, ris); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	if !metav1.IsControlledBy(workload, rbg) || !workload.GetDeletionTimestamp().IsZero() ||
-		expectedHash == "" || workload.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] != expectedHash {
+	if !metav1.IsControlledBy(ris, rbg) || !ris.GetDeletionTimestamp().IsZero() ||
+		expectedHash == "" || ris.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] != expectedHash {
 		return nil, nil
 	}
-	return workload, nil
+	return ris, nil
+}
+
+// roleInstanceSetFor reads the child a role owns without looking at its revision label. A caller
+// that compares revisions itself needs the child even when the label does not match: the label is
+// the whole role hash, which a strategy-only edit moves without changing the child template.
+func (r *RoleBasedGroupReconciler) roleInstanceSetFor(
+	ctx context.Context, reader client.Reader, rbg *workloadsv1alpha2.RoleBasedGroup,
+	role *workloadsv1alpha2.RoleSpec,
+) (*workloadsv1alpha2.RoleInstanceSet, error) {
+	if role.GetWorkloadSpec().Kind != "RoleInstanceSet" {
+		return nil, fmt.Errorf("unsupported rollout workload kind %q", role.GetWorkloadSpec().Kind)
+	}
+	ris := &workloadsv1alpha2.RoleInstanceSet{}
+	key := client.ObjectKey{Namespace: rbg.Namespace, Name: rbg.GetWorkloadName(role)}
+	if err := reader.Get(ctx, key, ris); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !ris.GetDeletionTimestamp().IsZero() {
+		return nil, nil
+	}
+	if !metav1.IsControlledBy(ris, rbg) {
+		// A child this RBG will adopt later in the same reconcile is not a missing child: its
+		// counts are the progress the role has made. Reading it as absent reset that progress to
+		// zero and wrote partitions that reversed a partially updated rollout during adoption.
+		// Only a child the reconciler would refuse to claim is treated as absent here; the
+		// rollout-completion barrier keeps its strict ownership check.
+		if err := reconciler.CheckWorkloadClaimable(ris, rbg); err != nil {
+			return nil, nil
+		}
+	}
+	return ris, nil
 }
 
 func (r *RoleBasedGroupReconciler) roleWorkloadRolloutComplete(
 	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec, expectedHash string,
 ) (bool, error) {
-	workload, err := r.targetRoleWorkload(ctx, rbg, role, expectedHash)
-	if err != nil || workload == nil || role.Replicas == nil {
+	ris, err := r.targetRoleInstanceSet(ctx, rbg, role, expectedHash)
+	if err != nil || ris == nil || role.Replicas == nil {
 		return false, err
 	}
-	desired := *role.Replicas
-	switch workload := workload.(type) {
-	case *workloadsv1alpha2.RoleInstanceSet:
-		return r.roleInstanceSetRolloutComplete(ctx, workload, desired)
-	case *appsv1.Deployment:
-		status := workload.Status
-		return ptr.Deref(workload.Spec.Replicas, -1) == desired &&
-			status.ObservedGeneration >= workload.Generation && status.Replicas == desired &&
-			status.UpdatedReplicas == desired && status.ReadyReplicas == desired, nil
-	case *appsv1.StatefulSet:
-		return rolloutStatefulSetComplete(workload, desired), nil
-	case *lwsv1.LeaderWorkerSet:
-		return r.leaderWorkerSetRolloutComplete(ctx, workload, desired)
+	return r.roleInstanceSetRolloutComplete(ctx, ris, *role.Replicas)
+}
+
+// roleWorkloadRolloutCompleteWithChild reports rollout completion for a child the caller has
+// already read. The coordinated rolling-update calculation needs the same child, so reading it
+// once here keeps a reconcile with a CoordinatedPolicy from issuing a second uncached read per
+// role, and both decisions then come from one snapshot of the same object.
+func (r *RoleBasedGroupReconciler) roleWorkloadRolloutCompleteWithChild(
+	ctx context.Context, rbg *workloadsv1alpha2.RoleBasedGroup, role *workloadsv1alpha2.RoleSpec,
+	child *workloadsv1alpha2.RoleInstanceSet, expectedHash string,
+) (bool, error) {
+	if child == nil || role.Replicas == nil || expectedHash == "" {
+		return false, nil
 	}
-	return false, nil
+	// Completion is decided only for a child this RBG owns. The coordination read accepts a
+	// claimable orphan so its counts can be used as progress, but a ready orphan must not clear the
+	// rollout barrier before it has been adopted: if adoption then fails, the group would report a
+	// completed rollout it never performed.
+	if !metav1.IsControlledBy(child, rbg) {
+		return false, nil
+	}
+	if child.GetLabels()[fmt.Sprintf(constants.RoleRevisionLabelKeyFmt, role.Name)] != expectedHash {
+		return false, nil
+	}
+	return r.roleInstanceSetRolloutComplete(ctx, child, *role.Replicas)
 }
 
 func (r *RoleBasedGroupReconciler) roleInstanceSetRolloutComplete(
@@ -153,98 +195,4 @@ func (r *RoleBasedGroupReconciler) roleInstanceSetRolloutComplete(
 		}
 	}
 	return count == desired, nil
-}
-
-func rolloutStatefulSetComplete(sts *appsv1.StatefulSet, desired int32) bool {
-	return sts.DeletionTimestamp.IsZero() && ptr.Deref(sts.Spec.Replicas, -1) == desired &&
-		sts.Status.ObservedGeneration >= sts.Generation && sts.Status.Replicas == desired &&
-		sts.Status.UpdatedReplicas == desired && sts.Status.ReadyReplicas == desired
-}
-
-// NewRevision only lists ControllerRevisions, but its API requires client.Client.
-// Override List to keep even that read off the cache; it never creates a revision.
-type rolloutRevisionReader struct {
-	client.Client
-	reader client.Reader
-}
-
-func (r rolloutRevisionReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	return r.reader.List(ctx, list, opts...)
-}
-
-func (r *RoleBasedGroupReconciler) leaderWorkerSetRolloutComplete(
-	ctx context.Context, lws *lwsv1.LeaderWorkerSet, desired int32,
-) (bool, error) {
-	if ptr.Deref(lws.Spec.Replicas, -1) != desired || lws.Status.Replicas != desired ||
-		lws.Status.ReadyReplicas != desired || lws.Status.UpdatedReplicas != desired {
-		return false, nil
-	}
-	selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
-		MatchLabels: map[string]string{lwsv1.SetNameLabelKey: lws.Name},
-	})
-	if err != nil {
-		return false, err
-	}
-	revisionReader := rolloutRevisionReader{Client: r.client, reader: r.apiReader}
-	revisions, err := lwsrevision.ListRevisions(ctx, revisionReader, lws, selector)
-	if err != nil {
-		return false, err
-	}
-	var highest *appsv1.ControllerRevision
-	for _, rev := range revisions {
-		if highest == nil || rev.Revision >= highest.Revision {
-			highest = rev
-		}
-	}
-	if highest == nil || highest.Labels[lwsv1.RevisionKey] == "" {
-		return false, nil
-	}
-	// LWS has no observedGeneration: require current revision data before trusting its persisted legacy key.
-	expected, err := lwsrevision.NewRevision(ctx, revisionReader, lws, "")
-	if err != nil {
-		return false, err
-	}
-	if !lwsrevision.EqualRevision(expected, highest) {
-		return false, nil
-	}
-	hash := highest.Labels[lwsv1.RevisionKey]
-	leader := &appsv1.StatefulSet{}
-	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(lws), leader); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if !metav1.IsControlledBy(leader, lws) || leader.Labels[lwsv1.RevisionKey] != hash ||
-		!rolloutStatefulSetComplete(leader, desired) {
-		return false, nil
-	}
-	for ordinal := int32(0); ordinal < desired; ordinal++ {
-		complete, err := r.leaderWorkerGroupRolloutComplete(ctx, lws, leader, ordinal, hash)
-		if err != nil || !complete {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-func (r *RoleBasedGroupReconciler) leaderWorkerGroupRolloutComplete(
-	ctx context.Context, lws *lwsv1.LeaderWorkerSet, leader *appsv1.StatefulSet, ordinal int32, hash string,
-) (bool, error) {
-	key := client.ObjectKey{Namespace: lws.Namespace, Name: fmt.Sprintf("%s-%d", lws.Name, ordinal)}
-	pod := &corev1.Pod{}
-	if err := r.apiReader.Get(ctx, key, pod); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if !metav1.IsControlledBy(pod, leader) || !pod.DeletionTimestamp.IsZero() ||
-		pod.Labels[lwsv1.RevisionKey] != hash || !lwspod.PodRunningAndReady(*pod) {
-		return false, nil
-	}
-	workers := ptr.Deref(lws.Spec.LeaderWorkerTemplate.Size, 1) - 1
-	if workers == 0 {
-		return true, nil
-	}
-	worker := &appsv1.StatefulSet{}
-	if err := r.apiReader.Get(ctx, key, worker); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	return metav1.IsControlledBy(worker, pod) && worker.Labels[lwsv1.RevisionKey] == hash &&
-		rolloutStatefulSetComplete(worker, workers), nil
 }

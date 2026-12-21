@@ -152,6 +152,19 @@ func TestInconsistentBaselines(t *testing.T) {
 			new:      map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{},
 			expected: false,
 		},
+		{
+			// A PodUID-only change must still write the status: the stale
+			// incarnation UID would otherwise stay persisted and defeat the
+			// foreign-baseline guard.
+			name: "different PodUIDs only",
+			old: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"pod-0": {"main": {RestartCount: 1, ImageID: "img-v1", PodUID: "uid-old"}},
+			},
+			new: map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
+				"pod-0": {"main": {RestartCount: 1, ImageID: "img-v1", PodUID: "uid-new"}},
+			},
+			expected: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1488,6 +1501,14 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	instance.Status.Conditions = append(instance.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{Type: workloadsv1alpha2.RoleInstanceCustomReady, Status: v1.ConditionFalse, Reason: "LiveExternal"})
 	synccontrol.EnforceRestartBudgetConditions(instance)
 	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	persistedLive := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), persistedLive))
+	liveTransitions := map[workloadsv1alpha2.RoleInstanceConditionType]metav1.Time{}
+	for _, condition := range persistedLive.Status.Conditions {
+		if condition.Reason == synccontrol.GroupRestartBudgetExceeded {
+			liveTransitions[condition.Type] = condition.LastTransitionTime
+		}
+	}
 	updater := &realStatusUpdater{Client: c, apiReader: c}
 	status := &workloadsv1alpha2.RoleInstanceStatus{ObservedGeneration: instance.Generation, Conditions: []workloadsv1alpha2.RoleInstanceCondition{
 		{Type: workloadsv1alpha2.RoleInstanceReady, Status: v1.ConditionTrue},
@@ -1508,6 +1529,12 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	require.Equal(t, v1.ConditionFalse, conditions[workloadsv1alpha2.RoleInstanceReady].Status)
 	require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceProgressing].Reason)
 	require.Equal(t, synccontrol.GroupRestartBudgetExceeded, conditions[workloadsv1alpha2.RoleInstanceDegraded].Reason)
+	for _, condition := range conditions {
+		if condition.Reason == synccontrol.GroupRestartBudgetExceeded {
+			require.EqualValues(t, instance.Generation, condition.ObservedGeneration)
+			require.Equal(t, liveTransitions[condition.Type], condition.LastTransitionTime)
+		}
+	}
 	// CustomReady is projected into computed status by main's status model, so
 	// it follows that ownership rule; only budget state is merged from live here.
 	require.Equal(t, "StaleExternal", conditions[workloadsv1alpha2.RoleInstanceCustomReady].Reason)
@@ -1530,6 +1557,15 @@ func TestStaleStatusPreservesLiveRestartBudget(t *testing.T) {
 	require.Contains(t, live.Status.Conditions, workloadsv1alpha2.RoleInstanceCondition{
 		Type: workloadsv1alpha2.RoleInstanceInPlaceUpdateReady, Status: v1.ConditionFalse,
 	})
+	require.False(t, slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceProgressing &&
+			cond.Status == v1.ConditionTrue &&
+			cond.Reason == synccontrol.GroupRestartBudgetExceeded
+	}), "a live reset must clear the budget-owned Progressing blocker")
+	require.False(t, slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+		return cond.Type == workloadsv1alpha2.RoleInstanceReady &&
+			cond.Reason == synccontrol.GroupRestartBudgetExceeded
+	}), "a live reset must clear the budget-owned Ready fact")
 	for _, cond := range live.Status.Conditions {
 		require.NotEqual(t, workloadsv1alpha2.RoleInstanceDegraded, cond.Type)
 		require.NotEqual(t, synccontrol.GroupRestartBudgetExceeded, cond.Reason)
@@ -1644,6 +1680,150 @@ func TestInconsistentConditionDetectsObservedGenerationChange(t *testing.T) {
 	newConds := append([]workloadsv1alpha2.RoleInstanceCondition(nil), oldConds...)
 	newConds[0].ObservedGeneration = 2
 	require.True(t, inconsistentCondition(oldConds, newConds))
+}
+
+// Budget recovery and a regular budgeted wave (resumeBudgetRestartWave ->
+// completeRestartingCondition) both record a completed Restarting condition from
+// a live read before the new group exists. A status write computed from an
+// informer snapshot that still shows the drained group as Ready must not drop
+// it, or the missing-member trigger would take the empty slots for lost and
+// start another counted wave instead of recreating the group.
+// IsCompletedRestartCondition matches Type/Status/Reason only, so both
+// completion sources take the same updateStatus/replaceConditionFrom path; the
+// cases only pin that neither message changes that.
+func TestCompletedWaveGuardSurvivesStaleReadySnapshot(t *testing.T) {
+	for name, message := range map[string]string{
+		"budget recovery":    "Group restart budget recovered; waiting for the recreated group to become Ready",
+		"regular completion": "Restart policy recreation completed; new failures re-arm after backoff",
+	} {
+		t.Run(name, func(t *testing.T) {
+			testCompletedWaveSurvivesStaleReadySnapshot(t, message)
+		})
+	}
+}
+
+type completedWaveFixture struct {
+	instance  *workloadsv1alpha2.RoleInstance
+	c         client.Client
+	updater   StatusUpdater
+	recovered metav1.Time
+	readyPods func(created time.Time) []*v1.Pod
+	guard     func() bool
+}
+
+func newCompletedWaveFixture(t *testing.T, message string) completedWaveFixture {
+	t.Helper()
+	ctx := context.Background()
+	instance := newReadinessTestInstance()
+	instance.Spec.ReadinessGates = nil
+	instance.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+		Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+		ActivateAfter:    workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+		MaxGroupRestarts: ptr.To[int32](1),
+	}
+	revision, err := revisioncontrol.NewRevisionControl().NewRevision(instance, 1, ptr.To[int32](0))
+	require.NoError(t, err)
+	instance.Status.ObservedGeneration = instance.Generation
+	instance.Status.LastReadyGeneration = instance.Generation
+	instance.Status.CurrentRevision, instance.Status.UpdateRevision = revision.Name, revision.Name
+	instance.Status.GroupRestartRevision = "recovered-revision"
+	recovered := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	instance.Status.Conditions = []workloadsv1alpha2.RoleInstanceCondition{{
+		Type: workloadsv1alpha2.RoleInstanceRestarting, Status: v1.ConditionFalse, LastTransitionTime: recovered,
+		Reason: "RestartCompleted", Message: message,
+	}}
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance).Build()
+	updater := newStatusUpdater(c, c)
+	readyPods := func(created time.Time) []*v1.Pod {
+		pods := []*v1.Pod{newReadinessTestPod(instance, "router"), newReadinessTestPod(instance, "sidecar")}
+		for i, pod := range pods {
+			pod.CreationTimestamp = metav1.NewTime(created)
+			pod.Labels = map[string]string{
+				constants.RoleInstanceNameLabelKey:  instance.Name,
+				constants.ComponentNameLabelKey:     instance.Spec.Components[i].Name,
+				constants.ComponentIDLabelKey:       "0",
+				apps.ControllerRevisionHashLabelKey: revision.Name,
+			}
+		}
+		return pods
+	}
+	guard := func() bool {
+		live := &workloadsv1alpha2.RoleInstance{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+		return slices.ContainsFunc(live.Status.Conditions, func(cond workloadsv1alpha2.RoleInstanceCondition) bool {
+			return cond.Type == workloadsv1alpha2.RoleInstanceRestarting && cond.Reason == "RestartCompleted"
+		})
+	}
+
+	return completedWaveFixture{instance: instance, c: c, updater: updater, recovered: recovered, readyPods: readyPods, guard: guard}
+}
+
+func testCompletedWaveSurvivesStaleReadySnapshot(t *testing.T, message string) {
+	t.Helper()
+	ctx := context.Background()
+	f := newCompletedWaveFixture(t, message)
+	instance, c, updater, recovered, readyPods, guard := f.instance, f.c, f.updater, f.recovered, f.readyPods, f.guard
+
+	// The informer still lists the drained group, Ready and created before recovery.
+	drained := readyPods(recovered.Add(-time.Hour))
+	for _, pod := range drained {
+		require.NoError(t, c.Create(ctx, pod))
+	}
+	stale := instance.DeepCopy()
+	computed := stale.Status.DeepCopy()
+	require.NoError(t, updater.UpdateInstanceStatus(ctx, stale, computed, drained))
+	require.True(t, guard(), "a Ready snapshot of the drained group must not clear the completed wave")
+
+	// Once the recreated group is Ready, the guard is dropped as usual.
+	recreated := readyPods(recovered.Add(time.Second))
+	for i, pod := range recreated {
+		require.NoError(t, c.Delete(ctx, drained[i]))
+		require.NoError(t, c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(instance), live))
+	computed = live.Status.DeepCopy()
+	require.NoError(t, updater.UpdateInstanceStatus(ctx, live, computed, recreated))
+	require.False(t, guard(), "the recreated group becoming Ready completes recovery")
+}
+
+// CreationTimestamp and LastTransitionTime are second-granular and the guard
+// compares them strictly, so a group created in the completion's second already
+// counts as the recreated group and drops the completed condition. Treating
+// equal as pre-completion would pin the condition for a same-second
+// replacement group.
+func TestCompletedWaveGuardSameSecondCountsAsRecreated(t *testing.T) {
+	ctx := context.Background()
+	f := newCompletedWaveFixture(t, "Restart policy recreation completed; new failures re-arm after backoff")
+	pods := f.readyPods(f.recovered.Time)
+	for _, pod := range pods {
+		require.NoError(t, f.c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, f.c.Get(ctx, client.ObjectKeyFromObject(f.instance), live))
+	require.NoError(t, f.updater.UpdateInstanceStatus(ctx, live, live.Status.DeepCopy(), pods))
+	require.False(t, f.guard(), "a group created in the completion's second is post-completion")
+}
+
+// Like the wave drain checks, the guard only attributes the Ready snapshot to
+// desired members: a scale-in surplus Pod that predates the completion must not
+// keep the completed condition once the recreated group is Ready.
+func TestCompletedWaveGuardIgnoresNonDesiredPods(t *testing.T) {
+	ctx := context.Background()
+	f := newCompletedWaveFixture(t, "Restart policy recreation completed; new failures re-arm after backoff")
+	pods := f.readyPods(f.recovered.Add(time.Second))
+	surplus := pods[0].DeepCopy()
+	surplus.Name = instanceutil.FormatComponentPodName(f.instance.Name, "router", 1, f.instance.GetRoleTemplateType())
+	surplus.Labels[constants.ComponentIDLabelKey] = "1"
+	surplus.CreationTimestamp = metav1.NewTime(f.recovered.Add(-time.Hour))
+	pods = append(pods, surplus)
+	for _, pod := range pods {
+		require.NoError(t, f.c.Create(ctx, pod))
+	}
+	live := &workloadsv1alpha2.RoleInstance{}
+	require.NoError(t, f.c.Get(ctx, client.ObjectKeyFromObject(f.instance), live))
+	require.NoError(t, f.updater.UpdateInstanceStatus(ctx, live, live.Status.DeepCopy(), pods))
+	require.False(t, f.guard(), "an old scale-in surplus Pod must not pin the completed wave")
 }
 
 // TestPreReadyRestartBaselinePreventsDelayedRecreation verifies the full
@@ -1957,7 +2137,7 @@ func TestPreReadyRestartBaselineWithRestartBudget(t *testing.T) {
 	require.EqualValues(t, 1, live.Status.LastReadyGeneration)
 	require.Zero(t, live.Status.GroupRestartCount)
 	require.Equal(t, map[string]map[string]workloadsv1alpha2.ContainerUpdateBaseline{
-		pods[0].Name: {"main": {RestartCount: 1, ImageID: "sha256:v1"}},
+		pods[0].Name: {"main": {RestartCount: 1, ImageID: "sha256:v1", PodUID: pods[0].UID}},
 	}, live.Status.RestartContainerBaselines)
 	require.Equal(t, live.Status.RestartContainerBaselines, live.Status.InPlaceUpdateContainerBaselines)
 
@@ -2114,4 +2294,392 @@ func TestLegacyBaselineStatusConverges(t *testing.T) {
 	next := instance.Status.DeepCopy()
 	next.SetRestartContainerBaselines(nil)
 	require.True(t, r.inconsistentStatus(instance, next), "intentional clears still require a write")
+}
+
+func TestRecreatePodSupersedesOldMembers(t *testing.T) {
+	for _, scenario := range []string{"completed", "current completion", "obsolete grace", "current grace"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			instance := newReadinessTestInstance()
+			instance.Spec.Components = instance.Spec.Components[:1]
+			instance.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			revisions := revisioncontrol.NewRevisionControl()
+			target, err := revisions.NewRevision(instance, 2, new(int32))
+			require.NoError(t, err)
+			old := target.DeepCopy()
+			old.Name = "revision-old"
+			pod := newReadinessTestPod(instance, "router")
+			pod.UID = "member"
+			pod.Labels = map[string]string{constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0"}
+			instanceutil.WriteRevisionHash(pod, old.Name)
+			current := strings.HasPrefix(scenario, "current")
+			if current {
+				instanceutil.WriteRevisionHash(pod, target.Name)
+			}
+			var active, inactive []*v1.Pod
+			if strings.HasSuffix(scenario, "grace") {
+				// Refreshing this unfinished patch would fail before deletion.
+				pod.Annotations = map[string]string{constants.InPlaceUpdateGraceKey: "{}"}
+				active = []*v1.Pod{pod}
+			} else {
+				pod.Status.Phase = v1.PodSucceeded
+				inactive = []*v1.Pod{pod}
+			}
+			c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(instance).WithObjects(instance, pod).Build()
+			recorder := record.NewFakeRecorder(20)
+			control := synccontrol.New(c, c, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(instance) })
+			r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: recorder}
+			status := &workloadsv1alpha2.RoleInstanceStatus{UpdateRevision: target.Name}
+			result := r.syncInstance(ctx, instance, status, old, target, []*apps.ControllerRevision{old, target}, active, inactive)
+			if scenario == "current grace" {
+				require.ErrorContains(t, result.err, constants.InPlaceUpdateGraceKey)
+			} else {
+				require.NoError(t, result.err)
+			}
+			err = c.Get(ctx, client.ObjectKeyFromObject(pod), &v1.Pod{})
+			if current {
+				require.NoError(t, err)
+			} else {
+				require.True(t, apierrors.IsNotFound(err), "outdated member must release its name: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecreateStartAfterUsesReadyTargetMembers(t *testing.T) {
+	instance := newReadinessTestInstance()
+	instance.Spec.Components[0].Template.Annotations = map[string]string{
+		"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["sidecar"]}`,
+	}
+	instance.Spec.Components[1].Size = ptr.To[int32](2)
+	instance.Status.ComponentStatuses = []workloadsv1alpha2.RoleInstanceComponentStatus{{Name: "sidecar", Size: 1, ReadyReplicas: 1}}
+	old := newReadinessTestPod(instance, "sidecar")
+	instanceutil.WriteRevisionHash(old, "old")
+	terminating := old.DeepCopy()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	current := old.DeepCopy()
+	current.Status.Conditions = append(current.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+	instanceutil.WriteRevisionHash(current, "target")
+	_, inactive := prepareRecreatePods(instance, "target", []*v1.Pod{old, current}, []*v1.Pod{terminating})
+	require.Len(t, inactive, 1)
+	require.EqualValues(t, 2, instance.Status.ComponentStatuses[1].Size)
+	require.EqualValues(t, 1, instance.Status.ComponentStatuses[1].ReadyReplicas)
+	prepareRecreatePods(instance, "target", nil, []*v1.Pod{terminating})
+	require.Zero(t, instance.Status.ComponentStatuses[1].ReadyReplicas)
+}
+
+func TestRecreateStartAfterCreatesDependentWhileInstanceGateIsHeld(t *testing.T) {
+	ctx := context.Background()
+	ri := newReadinessTestInstance()
+	ri.Name = "ordered"
+	ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+	ri.Spec.Components[0].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["sidecar"]}`}
+	ri.Status.Conditions[0].Status = v1.ConditionFalse
+	revisions := revisioncontrol.NewRevisionControl()
+	target, err := revisions.NewRevision(ri, 2, new(int32))
+	require.NoError(t, err)
+	pod := newReadinessTestPod(ri, "sidecar")
+	pod.Labels = map[string]string{constants.ComponentNameLabelKey: "sidecar", constants.ComponentIDLabelKey: "0"}
+	instanceutil.WriteRevisionHash(pod, target.Name)
+	pod.Spec.ReadinessGates = []v1.PodReadinessGate{{ConditionType: constants.InPlaceUpdateReady}, {ConditionType: constants.InstancePodReadyConditionType}, {ConditionType: "example.com/ready"}}
+	const held = `[{"userAgent":"Lifecycle","key":"InstanceReady"}]`
+	pod.Status.Conditions = []v1.PodCondition{
+		{Type: v1.PodReady, Status: v1.ConditionFalse},
+		{Type: v1.ContainersReady, Status: v1.ConditionTrue},
+		{Type: constants.InPlaceUpdateReady, Status: v1.ConditionTrue},
+		{Type: constants.InstancePodReadyConditionType, Status: v1.ConditionFalse, Message: held},
+		{Type: "example.com/ready", Status: v1.ConditionTrue},
+	}
+	for _, i := range []int{1, 2, 4} {
+		blocked := pod.DeepCopy()
+		blocked.Status.Conditions[i].Status = v1.ConditionFalse
+		copyRI := ri.DeepCopy()
+		prepareRecreatePods(copyRI, target.Name, []*v1.Pod{blocked}, nil)
+		require.Zero(t, copyRI.Status.ComponentStatuses[1].ReadyReplicas, "blocked by %s", blocked.Status.Conditions[i].Type)
+	}
+	blocked := pod.DeepCopy()
+	blocked.Status.Conditions[3].Message = `[{"userAgent":"Lifecycle","key":"InstanceReady"},{"userAgent":"Other","key":"Hold"}]`
+	prepareRecreatePods(ri, target.Name, []*v1.Pod{blocked}, nil)
+	require.Zero(t, ri.Status.ComponentStatuses[1].ReadyReplicas)
+	c := fake.NewClientBuilder().WithScheme(readinessTestScheme(t)).WithStatusSubresource(ri).WithObjects(ri, pod).Build()
+	recorder := record.NewFakeRecorder(20)
+	control := synccontrol.New(c, c, recorder, nil)
+	t.Cleanup(func() { control.ClearRestarting(ri) })
+	r := &reconciler{Client: c, revisionControl: revisions, syncControl: control, recorder: recorder}
+	result := r.syncInstance(ctx, ri, &workloadsv1alpha2.RoleInstanceStatus{}, target, target, []*apps.ControllerRevision{target}, []*v1.Pod{pod}, nil)
+	require.NoError(t, result.err)
+	router := newReadinessTestPod(ri, "router")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(router), &v1.Pod{}))
+}
+
+func TestRecreatePodWaitsForMembersAfterMissedStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		ordered            bool
+		checkAfterDeletion bool
+	}{
+		{name: "first update"},
+		{name: "rollback during deletion", checkAfterDeletion: true},
+		{name: "rollback with same-name replacement", checkAfterDeletion: true},
+		{name: "rollback after in-place update"},
+		{name: "rollback before dependent creation", ordered: true, checkAfterDeletion: true},
+		{name: "rollback to unfinished revision", ordered: true},
+		{name: "rollback with unready prerequisite", ordered: true},
+		{name: "rollback with active prerequisite", ordered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			scenario := tc.name
+			active := scenario == "rollback with active prerequisite"
+			ordered := tc.ordered
+			if ordered {
+				ri.Spec.Components[1].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["router"]}`}
+			} else {
+				ri.Spec.Components = ri.Spec.Components[:1]
+			}
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Generation = 3
+			ri.Status.ObservedGeneration = 1
+			ri.Status.LastReadyGeneration = 1
+			revisions := revisioncontrol.NewRevisionControl()
+			a, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = a.Name, a.Name
+			if scenario == "first update" {
+				// RIS can move an unavailable instance before its first status write.
+				ri.Generation = 2
+				ri.Status = workloadsv1alpha2.RoleInstanceStatus{}
+			}
+			pod := newReadinessTestPod(ri, "router")
+			pod.UID = "original"
+			pod.Finalizers = []string{"test.rbg.io/hold"}
+			pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+			pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: "router", constants.ComponentIDLabelKey: "0"}
+			instanceutil.WriteRevisionHash(pod, a.Name)
+			if scenario == "first update" {
+				instanceutil.WriteRevisionHash(pod, "old")
+			}
+			a.Namespace = ri.Namespace
+			objects := []client.Object{ri, pod, a}
+			if scenario == "rollback to unfinished revision" {
+				// C -> A -> B -> A. A never finished, so C is still current.
+				old := ri.DeepCopy()
+				old.Spec.Components[0].Template.Annotations = map[string]string{"version": "C"}
+				cRev, err := revisions.NewRevision(old, 0, new(int32))
+				require.NoError(t, err)
+				require.NotEqual(t, a.Name, cRev.Name)
+				cRev.Namespace = ri.Namespace
+				objects = append(objects, cRev)
+				ri.Generation, ri.Status.ObservedGeneration = 4, 3
+				ri.Status.CurrentRevision, ri.Status.UpdateRevision = cRev.Name, "B"
+			}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, pod).WithObjects(objects...).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(obj client.Object) []string { return []string{string(metav1.GetControllerOf(obj).UID)} }).Build()
+			// The RI watch sees A again before the Pod watch catches up.
+			member := pod.DeepCopy()
+			switch scenario {
+			case "rollback with active prerequisite":
+			case "rollback with unready prerequisite":
+				member.Status.Conditions = nil
+			case "rollback after in-place update":
+				instanceutil.WriteRevisionHash(member, "B")
+			case "rollback with same-name replacement":
+				member.UID = "replacement"
+			default:
+				member.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ri, member).Build()
+			recorder := record.NewFakeRecorder(20)
+			control := synccontrol.New(c, c, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(ri) })
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
+				apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			if scenario == "rollback to unfinished revision" {
+				// A queued Ready event can arrive after rollback but before the
+				// DELETE. A NotReady observation must not consume the rollback check.
+				cached := pod.DeepCopy()
+				cached.Status.Conditions = nil
+				require.NoError(t, c.Status().Update(ctx, cached))
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				cached.Status = pod.Status
+				require.NoError(t, c.Status().Update(ctx, cached))
+			}
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			if ordered {
+				dependent := newReadinessTestPod(ri, "sidecar")
+				err := c.Get(ctx, client.ObjectKeyFromObject(dependent), &v1.Pod{})
+				if active {
+					require.NoError(t, err, "a confirmed router should release its dependent")
+					return
+				}
+				require.True(t, apierrors.IsNotFound(err), "a stale router cannot satisfy startAfter: %v", err)
+			}
+			if scenario != "first update" {
+				require.Positive(t, result.RequeueAfter)
+				before := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, c.Get(ctx, key, before))
+				require.Equal(t, ri.Status.ObservedGeneration, before.Status.ObservedGeneration)
+				if !tc.checkAfterDeletion {
+					return
+				}
+				// Once the Pod watch reports the deletion, publish an incomplete revision.
+				require.NoError(t, c.Delete(ctx, pod))
+				_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+			}
+			got := &workloadsv1alpha2.RoleInstance{}
+			require.NoError(t, c.Get(ctx, key, got))
+			require.Equal(t, a.Name, got.Status.UpdateRevision)
+			require.Empty(t, got.Status.CurrentRevision)
+			require.Zero(t, got.Status.ComponentStatuses[0].UpdatedReplicas)
+			require.Equal(t, ri.Status.LastReadyGeneration, got.Status.LastReadyGeneration)
+		})
+	}
+}
+
+func TestRecreatePodRollbackRechecksDelayedMembers(t *testing.T) {
+	for _, ordered := range []bool{false, true} {
+		name := "parallel delayed ADD"
+		if ordered {
+			name = "ordered delayed Ready"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			ri := newReadinessTestInstance()
+			ri.Spec.UpdatePolicy = &workloadsv1alpha2.RoleInstanceUpdatePolicy{Type: workloadsv1alpha2.RoleInstanceUpdatePolicyRecreatePod}
+			ri.Spec.RestartPolicyConfig = &workloadsv1alpha2.RestartPolicyConfig{
+				Type:             workloadsv1alpha2.RecreateRoleInstanceOnPodRestart,
+				ActivateAfter:    workloadsv1alpha2.RestartPolicyActivateAfterCreated,
+				MaxGroupRestarts: ptr.To[int32](0),
+			}
+			if ordered {
+				ri.Spec.Components[1].Template.Annotations = map[string]string{"rolebasedgroup.workloads.x-k8s.io/component-depends-on": `{"startAfter":["router"]}`}
+			}
+
+			// C -> A -> B -> A. Neither A nor B finished, so C is still current.
+			revisions := revisioncontrol.NewRevisionControl()
+			ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "C"}
+			current, err := revisions.NewRevision(ri, 1, new(int32))
+			require.NoError(t, err)
+			ri.Spec.Components[0].Template.Annotations = map[string]string{"version": "A"}
+			target, err := revisions.NewRevision(ri, 2, new(int32))
+			require.NoError(t, err)
+			current.Namespace, target.Namespace = ri.Namespace, ri.Namespace
+			ri.Generation, ri.Status.ObservedGeneration = 4, 3
+			ri.Status.CurrentRevision, ri.Status.UpdateRevision = current.Name, "B"
+			member := func(component string) *v1.Pod {
+				pod := newReadinessTestPod(ri, component)
+				pod.Status.Conditions = append(pod.Status.Conditions, v1.PodCondition{Type: v1.ContainersReady, Status: v1.ConditionTrue})
+				pod.UID = types.UID(component)
+				pod.Labels = map[string]string{constants.RoleInstanceNameLabelKey: ri.Name, constants.ComponentNameLabelKey: component, constants.ComponentIDLabelKey: "0"}
+				instanceutil.WriteRevisionHash(pod, target.Name)
+				return pod
+			}
+			router, sidecar := member("router"), member("sidecar")
+			router.Finalizers = []string{"test.rbg.io/hold"}
+			scheme := readinessTestScheme(t)
+			require.NoError(t, apps.AddToScheme(scheme))
+			live := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ri, router).WithObjects(ri, current, target, router).
+				WithIndex(&v1.Pod{}, fieldindex.IndexNameForOwnerRefUID, func(client.Object) []string { return []string{string(ri.UID)} }).Build()
+			cached := &v1.PodList{Items: []v1.Pod{*router.DeepCopy()}}
+			if ordered {
+				cached.Items[0].Status.Conditions = nil
+				unready := router.DeepCopy()
+				unready.Status.Conditions = nil
+				require.NoError(t, live.Status().Update(ctx, unready))
+			} else {
+				require.NoError(t, live.Create(ctx, sidecar))
+				require.NoError(t, live.Delete(ctx, router))
+			}
+			// Only Pod reads lag. Writes (including a duplicate create) hit the API.
+			c := interceptor.NewClient(live, interceptor.Funcs{
+				List: func(ctx context.Context, base client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if pods, ok := list.(*v1.PodList); ok && cached != nil {
+						cached.DeepCopyInto(pods)
+						return nil
+					}
+					return base.List(ctx, list, opts...)
+				},
+				Get: func(ctx context.Context, base client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*v1.Pod); ok && cached != nil && len(cached.Items) == 1 && key.Name == sidecar.Name {
+						return apierrors.NewNotFound(v1.Resource("pods"), key.Name)
+					}
+					return base.Get(ctx, key, obj, opts...)
+				},
+			})
+			recorder := record.NewFakeRecorder(30)
+			control := synccontrol.New(c, live, recorder, nil)
+			t.Cleanup(func() { control.ClearRestarting(ri) })
+			r := &reconciler{Client: c, scheme: scheme, recorder: recorder, syncControl: control, revisionControl: revisions,
+				apiReader: live, controllerHistory: historyutil.NewHistory(c), statusUpdater: newStatusUpdater(c, live), revisionEqualityCache: lru.New(32)}
+			key := client.ObjectKeyFromObject(ri)
+			run := func() (reconcile.Result, error) {
+				return r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			}
+			status := func() workloadsv1alpha2.RoleInstanceStatus {
+				got := &workloadsv1alpha2.RoleInstance{}
+				require.NoError(t, live.Get(ctx, key, got))
+				return got.Status
+			}
+			_, err = run()
+			if ordered {
+				require.NoError(t, err)
+				// The informer sees a transient Ready event after the live Pod lost readiness.
+				cached.Items[0].Status = router.Status
+			} else {
+				require.ErrorContains(t, err, "already exists")
+				// The sidecar ADD arrives before the router DELETE.
+				cached.Items = append(cached.Items, *sidecar.DeepCopy())
+			}
+			before := status()
+			require.Equal(t, ri.Generation, before.ObservedGeneration)
+			require.Equal(t, current.Name, before.CurrentRevision)
+			require.Equal(t, target.Name, before.UpdateRevision)
+
+			result, err := run()
+			require.NoError(t, err)
+			if ordered {
+				require.True(t, apierrors.IsNotFound(live.Get(ctx, client.ObjectKeyFromObject(sidecar), &v1.Pod{})))
+			}
+			assert.Equal(t, current.Name, status().CurrentRevision)
+			assert.Positive(t, result.RequeueAfter)
+
+			// Deliver the actual Pod state. The rollout deletion must not be
+			// charged to the zero restart budget.
+			cached = nil
+			_, err = run()
+			require.NoError(t, err)
+			require.False(t, status().RestartBudgetExhausted)
+
+			// A confirmed replacement or a genuinely ready prerequisite must
+			// still let the rollout progress.
+			fresh := &v1.Pod{}
+			require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(router), fresh))
+			if ordered {
+				fresh.Status = router.Status
+				require.NoError(t, live.Status().Update(ctx, fresh))
+			} else {
+				fresh.Finalizers = nil
+				require.NoError(t, live.Update(ctx, fresh))
+				replacement := member("router")
+				replacement.UID = "replacement"
+				require.NoError(t, live.Create(ctx, replacement))
+			}
+			_, err = run()
+			require.NoError(t, err)
+			if ordered {
+				require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(sidecar), &v1.Pod{}))
+			} else {
+				require.Equal(t, target.Name, status().CurrentRevision)
+			}
+			require.False(t, status().RestartBudgetExhausted)
+		})
+	}
 }
